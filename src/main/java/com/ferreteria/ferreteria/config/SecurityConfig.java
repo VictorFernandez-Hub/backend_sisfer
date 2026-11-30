@@ -6,6 +6,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
+import org.springframework.http.MediaType;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.authentication.configuration.AuthenticationConfiguration;
@@ -98,15 +99,24 @@ public class SecurityConfig {
 
                 .anyRequest().authenticated()
             )
-            // Un usuario con sesión que intenta usar algo que su rol no permite queda en la bitácora
-            .exceptionHandling(ex -> ex.accessDeniedHandler((request, response, denegado) -> {
-                String ruta = request.getRequestURI();
-                String[] partes = ruta.split("/");
-                String modulo = partes.length > 2 ? partes[2].toUpperCase() : "SISTEMA";
-                bitacora.registrarFallo(modulo, "ACCESO_DENEGADO", "",
-                        "Intentó " + request.getMethod() + " " + ruta + " sin permiso");
-                response.sendError(HttpServletResponse.SC_FORBIDDEN);
-            }));
+            .exceptionHandling(ex -> ex
+                // Sesión no iniciada o caducada -> 401 para que el interceptor muestre el modal de sesión expirada
+                .authenticationEntryPoint((request, response, authException) -> {
+                    response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+                    response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+                    response.setCharacterEncoding("UTF-8");
+                    response.getWriter().write("{\"mensaje\":\"Tu sesión ha expirado. Inicia sesión nuevamente para continuar.\"}");
+                })
+                // Usuario con sesión activa pero sin permiso para el recurso -> 403 y registro en bitácora
+                .accessDeniedHandler((request, response, denegado) -> {
+                    String ruta = request.getRequestURI();
+                    String[] partes = ruta.split("/");
+                    String modulo = partes.length > 2 ? partes[2].toUpperCase() : "SISTEMA";
+                    bitacora.registrarFallo(modulo, "ACCESO_DENEGADO", "",
+                            "Intentó " + request.getMethod() + " " + ruta + " sin permiso");
+                    response.sendError(HttpServletResponse.SC_FORBIDDEN);
+                })
+            );
 
         return http.build();
     }
