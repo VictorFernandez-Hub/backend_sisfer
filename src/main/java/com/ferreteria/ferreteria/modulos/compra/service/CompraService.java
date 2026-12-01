@@ -45,6 +45,14 @@ public class CompraService {
 
     // ------------------------------------------------------------------ consultas
 
+    /** Siguiente número de factura: F001 y una más que las facturas ya registradas. */
+    public String siguienteFactura() {
+        Integer hechas = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM compra WHERE tipo_doc = 'FACTURA'", Integer.class);
+        int siguiente = (hechas == null ? 0 : hechas) + 1;
+        return String.format("F001-%08d", siguiente);
+    }
+
     public List<CompraResumen> listar() {
         return jdbc.query("""
                 SELECT c.id_compra, c.numero, c.fec_compra, p.razon_social, c.tipo_doc, c.num_doc,
@@ -231,6 +239,14 @@ public class CompraService {
             String mensaje = causa.getMessage() != null ? causa.getMessage() : "No se pudo confirmar la compra";
             throw new IllegalArgumentException(mensaje);
         }
+        // La compra dice de quién es la mercadería. El producto deja de figurar sin proveedor.
+        jdbc.update("""
+                UPDATE producto p
+                JOIN linea_compra l ON l.id_producto = p.id_producto
+                JOIN compra c ON c.id_compra = l.id_compra
+                SET p.id_proveedor = c.id_proveedor
+                WHERE c.id_compra = ?
+                """, id);
     }
 
     @Transactional

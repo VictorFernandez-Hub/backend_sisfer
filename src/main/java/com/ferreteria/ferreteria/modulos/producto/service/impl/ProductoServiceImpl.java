@@ -117,27 +117,15 @@ public class ProductoServiceImpl implements ProductoService {
         producto.setCategoria(buscarCategoriaActiva(dto.getId_categoria()));
         producto.setMarca(buscarMarcaActiva(dto.getId_marca()));
         producto.setUnidad(buscarUnidad(dto.getId_unidad()));
-        producto.setProveedor(buscarProveedorActivo(dto.getId_proveedor()));
-        // El costo lo fija la primera compra; el precio de venta lo puede registrar el administrador desde ya
-        producto.setPrecio_compra(dto.getPrecio_compra() != null ? dto.getPrecio_compra() : BigDecimal.ZERO);
-        producto.setPrecio_venta(dto.getPrecio_venta() != null ? dto.getPrecio_venta() : BigDecimal.ZERO);
+        producto.setProveedor(dto.getId_proveedor() == null ? null : buscarProveedorActivo(dto.getId_proveedor()));
+        // El costo y el stock nacen en cero. Entran al confirmar la compra.
+        // El precio de venta lo fija después el administrador, cuando ya hay costo.
+        producto.setPrecio_compra(BigDecimal.ZERO);
+        producto.setPrecio_venta(BigDecimal.ZERO);
         producto.setStock_minimo(dto.getStock_minimo());
         producto.setEstado(dto.getEstado() != null ? dto.getEstado() : "ACTIVO");
-        // stock_actual NO se asigna con JPA: si hay stock inicial entra como ajuste + kardex
-
-        BigDecimal stockInicial = dto.getStock_inicial();
-        if (stockInicial != null && stockInicial.compareTo(BigDecimal.ZERO) > 0
-                && (dto.getPrecio_compra() == null || dto.getPrecio_compra().compareTo(BigDecimal.ZERO) <= 0)) {
-            throw new IllegalArgumentException(
-                    "El stock inicial necesita un costo de apertura mayor que cero. Si no conoce el costo, deje el stock en 0 y regístrelo con una compra.");
-        }
 
         Producto guardado = productoRepository.saveAndFlush(producto);
-
-        if (stockInicial != null && stockInicial.compareTo(BigDecimal.ZERO) > 0) {
-            registrarStockInicial(guardado, stockInicial);
-            guardado.setStock_actual(stockInicial); // Solo para la respuesta; JPA no escribe esta columna
-        }
 
         bitacora.registrar("PRODUCTOS", "CREAR", "Creó el producto " + guardado.getCodigo()
                 + (guardado.getStock_actual() != null && guardado.getStock_actual().signum() > 0
@@ -172,13 +160,16 @@ public class ProductoServiceImpl implements ProductoService {
         }
 
         StringBuilder c = new StringBuilder();
-        Long proveedorActual = producto.getProveedor() != null ? producto.getProveedor().getId_proveedor() : null;
-        if (!Objects.equals(proveedorActual, dto.getId_proveedor())) {
-            Proveedor nuevo = buscarProveedorActivo(dto.getId_proveedor());
-            c.append("Proveedor: ")
-             .append(producto.getProveedor() != null ? producto.getProveedor().getRazon_social() : "(sin proveedor)")
-             .append(" → ").append(nuevo.getRazon_social()).append("; ");
-            producto.setProveedor(nuevo);
+        // El proveedor no se cambia desde esta pantalla. Lo deja la compra confirmada.
+        if (dto.getId_proveedor() != null) {
+            Long proveedorActual = producto.getProveedor() != null ? producto.getProveedor().getId_proveedor() : null;
+            if (!Objects.equals(proveedorActual, dto.getId_proveedor())) {
+                Proveedor nuevo = buscarProveedorActivo(dto.getId_proveedor());
+                c.append("Proveedor: ")
+                 .append(producto.getProveedor() != null ? producto.getProveedor().getRazon_social() : "(sin proveedor)")
+                 .append(" → ").append(nuevo.getRazon_social()).append("; ");
+                producto.setProveedor(nuevo);
+            }
         }
         if (!java.util.Objects.equals(producto.getNombre(), dto.getNombre()))
             c.append("Nombre: ").append(producto.getNombre()).append(" → ").append(dto.getNombre()).append("; ");
@@ -187,6 +178,7 @@ public class ProductoServiceImpl implements ProductoService {
         // Si no se envían precios se conservan los actuales
         if (dto.getPrecio_compra() == null) dto.setPrecio_compra(producto.getPrecio_compra());
         if (dto.getPrecio_venta() == null) dto.setPrecio_venta(producto.getPrecio_venta());
+        validarPrecios(dto.getPrecio_compra(), dto.getPrecio_venta());
         // Regla del negocio: el precio de venta solo lo cambia el administrador del negocio
         if (producto.getPrecio_venta().compareTo(dto.getPrecio_venta()) != 0 && !esAdminNegocio()) {
             throw new IllegalArgumentException("Solo el administrador del negocio puede cambiar el precio de venta.");

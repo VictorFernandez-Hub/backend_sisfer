@@ -178,6 +178,10 @@ public class ComprobantePdfService {
         total(t, "Op. gravada", "S/ " + dinero(v.totSubtotal()), NORMAL);
         total(t, "IGV (" + porcentaje + "%)", "S/ " + dinero(v.totIgv()), NORMAL);
         total(t, "TOTAL", "S/ " + dinero(v.totTotal()), TOTAL);
+        if (v.montoRecibido() != null) {
+            total(t, "Recibido", "S/ " + dinero(v.montoRecibido()), NORMAL);
+            total(t, "Vuelto", "S/ " + dinero(v.vuelto() == null ? BigDecimal.ZERO : v.vuelto()), NORMAL);
+        }
         doc.add(t);
 
         Paragraph letras = new Paragraph("SON: " + MontoEnLetras.convertir(v.totTotal()), NEGRITA);
