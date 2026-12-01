@@ -17,6 +17,8 @@ import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.access.expression.WebExpressionAuthorizationManager;
+import org.springframework.security.web.access.intercept.RequestAuthorizationContext;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
@@ -44,6 +46,9 @@ public class SecurityConfig {
 
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http, BitacoraService bitacora) throws Exception {
+        var escribeProducto = new WebExpressionAuthorizationManager(
+                "hasAnyAuthority('ADMIN_SISTEMA','ROLE_ADMIN_SISTEMA','ADMIN_NEGOCIO','ROLE_ADMIN_NEGOCIO','ALMACENERO','ROLE_ALMACENERO')"
+                        + " or (hasAuthority('MOD_PRODUCTOS') and !hasAnyAuthority('VENDEDOR','ROLE_VENDEDOR'))");
         http
             .cors(Customizer.withDefaults())
             .csrf(csrf -> csrf.disable())
@@ -72,7 +77,11 @@ public class SecurityConfig {
                     .hasAnyAuthority("ADMIN_SISTEMA", "ROLE_ADMIN_SISTEMA", "ADMIN_NEGOCIO", "ROLE_ADMIN_NEGOCIO", "ALMACENERO", "ROLE_ALMACENERO", "MOD_PRODUCTOS")
                 .requestMatchers(HttpMethod.PATCH, "/api/productos/categorias/**", "/api/productos/marcas/**", "/api/productos/unidades/**")
                     .hasAnyAuthority("ADMIN_SISTEMA", "ROLE_ADMIN_SISTEMA", "ADMIN_NEGOCIO", "ROLE_ADMIN_NEGOCIO", "ALMACENERO", "ROLE_ALMACENERO", "MOD_PRODUCTOS")
-                .requestMatchers("/api/productos/**", "/api/inventario/**").authenticated()
+                .requestMatchers(HttpMethod.GET, "/api/productos/**", "/api/inventario/**").authenticated()
+                .requestMatchers(HttpMethod.POST, "/api/productos/**").access(escribeProducto)
+                .requestMatchers(HttpMethod.PUT, "/api/productos/**").access(escribeProducto)
+                .requestMatchers(HttpMethod.PATCH, "/api/productos/**").access(escribeProducto)
+                .requestMatchers(HttpMethod.DELETE, "/api/productos/**").access(escribeProducto)
                 .requestMatchers("/api/proveedores/**").authenticated()
                 .requestMatchers("/api/consulta/**").authenticated()
 

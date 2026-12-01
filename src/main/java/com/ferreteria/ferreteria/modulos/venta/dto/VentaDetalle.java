@@ -20,6 +20,8 @@ public record VentaDetalle(
         BigDecimal totSubtotal,
         BigDecimal totIgv,
         BigDecimal totTotal,
+        BigDecimal montoRecibido,
+        BigDecimal vuelto,
         String estado,
         String observacion,
         String usuario,
@@ -49,7 +51,7 @@ public record VentaDetalle(
 
     public VentaDetalle conLineas(Comprobante comp, List<Linea> lista) {
         return new VentaDetalle(idVenta, numero, fecVenta, idCliente, cliente, tipoDocCliente, numDocCliente,
-                direccionCliente, idMetodo, metodo, codigoOperacion, totSubtotal, totIgv, totTotal, estado, observacion,
-                usuario, comp, lista);
+                direccionCliente, idMetodo, metodo, codigoOperacion, totSubtotal, totIgv, totTotal,
+                montoRecibido, vuelto, estado, observacion, usuario, comp, lista);
     }
 }

@@ -93,6 +93,10 @@ public class VentaService {
             sql.append(" AND v.fec_venta < ?");
             params.add(hasta.plusDays(1).atStartOfDay());
         }
+        if (soloSusVentas()) {
+            sql.append(" AND v.id_usuario = ?");
+            params.add(idUsuarioActual());
+        }
         sql.append(" ORDER BY v.id_venta DESC LIMIT 500");
 
         return jdbc.query(sql.toString(),
@@ -114,7 +118,7 @@ public class VentaService {
         List<VentaDetalle> cab = jdbc.query("""
                 SELECT v.id_venta, v.numero, v.fec_venta, v.id_cliente, c.nombres, c.tipo_doc, c.num_doc,
                        c.direccion, v.id_metodo, m.nombre AS metodo, v.codigo_operacion,
-                       v.tot_subtotal, v.tot_igv, v.tot_total,
+                       v.tot_subtotal, v.tot_igv, v.tot_total, v.monto_recibido, v.vuelto,
                        v.estado, v.observacion, u.cuenta
                 FROM venta v
                 JOIN cliente c ON c.id_cliente = v.id_cliente
@@ -137,6 +141,8 @@ public class VentaService {
                         rs.getBigDecimal("tot_subtotal"),
                         rs.getBigDecimal("tot_igv"),
                         rs.getBigDecimal("tot_total"),
+                        rs.getBigDecimal("monto_recibido"),
+                        rs.getBigDecimal("vuelto"),
                         rs.getString("estado"),
                         rs.getString("observacion"),
                         rs.getString("cuenta"),
@@ -191,11 +197,15 @@ public class VentaService {
                 (rs, i) -> new OpcionVenta(rs.getLong("id_metodo"), rs.getString("codigo"), rs.getString("nombre")));
     }
 
-    /** Tipos de comprobante: boleta y factura. */
+    /** Tipos de comprobante. El nombre incluye el número que se emitirá al cobrar. */
     public List<OpcionVenta> tiposComprobante() {
-        return jdbc.query("SELECT id_tipo_comp, codigo, nombre, serie FROM tipo_comp ORDER BY id_tipo_comp",
+        return jdbc.query("""
+                SELECT id_tipo_comp, codigo, nombre, serie, num_actual + 1 AS siguiente
+                FROM tipo_comp ORDER BY id_tipo_comp
+                """,
                 (rs, i) -> new OpcionVenta(rs.getLong("id_tipo_comp"), rs.getString("codigo"),
-                        rs.getString("nombre") + " (" + rs.getString("serie") + ")"));
+                        rs.getString("nombre") + " " + rs.getString("serie") + "-"
+                                + String.format("%08d", rs.getInt("siguiente"))));
     }
 
     // ------------------------------------------------------------------ registrar / editar
@@ -213,18 +223,21 @@ public class VentaService {
         jdbc.update(con -> {
             PreparedStatement ps = con.prepareStatement("""
                     INSERT INTO venta (id_cliente, id_metodo, codigo_operacion, id_usuario, numero,
-                                       tot_subtotal, tot_igv, tot_total, estado, observacion)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'BORRADOR', ?)
+                                       tot_subtotal, tot_igv, tot_total, monto_recibido, vuelto, estado, observacion)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'BORRADOR', ?)
                     """, Statement.RETURN_GENERATED_KEYS);
             ps.setLong(1, req.idCliente());
             ps.setLong(2, req.idMetodo());
             ps.setString(3, texto(req.codigoOperacion()));
             ps.setInt(4, idUsuario);
             ps.setString(5, temporal);
+            BigDecimal[] efectivo = efectivoDe(req, t.total());
             ps.setBigDecimal(6, t.subtotal());
             ps.setBigDecimal(7, t.igv());
             ps.setBigDecimal(8, t.total());
-            ps.setString(9, texto(req.observacion()));
+            ps.setBigDecimal(9, efectivo[0]);
+            ps.setBigDecimal(10, efectivo[1]);
+            ps.setString(11, texto(req.observacion()));
             return ps;
         }, keys);
 
@@ -277,12 +290,14 @@ public class VentaService {
         List<LineaCalculada> lineas = calcularLineas(req, preciosGuardados);
         Totales t = totales(lineas);
 
+        BigDecimal[] efectivo = efectivoDe(req, t.total());
         jdbc.update("""
                 UPDATE venta
-                SET id_cliente = ?, id_metodo = ?, codigo_operacion = ?, tot_subtotal = ?, tot_igv = ?, tot_total = ?, observacion = ?
+                SET id_cliente = ?, id_metodo = ?, codigo_operacion = ?, tot_subtotal = ?, tot_igv = ?, tot_total = ?,
+                    monto_recibido = ?, vuelto = ?, observacion = ?
                 WHERE id_venta = ? AND estado = 'BORRADOR'
                 """, req.idCliente(), req.idMetodo(), texto(req.codigoOperacion()), t.subtotal(), t.igv(), t.total(),
-                texto(req.observacion()), id);
+                efectivo[0], efectivo[1], texto(req.observacion()), id);
         jdbc.update("DELETE FROM linea_venta WHERE id_venta = ?", id);
         guardarLineas(id, lineas);
         VentaDetalle v = obtener(id);
@@ -351,7 +366,7 @@ public class VentaService {
             throw new IllegalArgumentException("La venta ya está anulada");
         }
         if (!esAdminNegocio()) {
-            throw new IllegalArgumentException("Solo el administrador del negocio puede anular una venta confirmada");
+            validarAnulacionDelVendedor(id, idUsuario);
         }
         if (m.length() < 5) {
             throw new IllegalArgumentException("Indique el motivo de la anulación (mínimo 5 caracteres)");
@@ -588,6 +603,77 @@ public class VentaService {
 
     private String texto(String s) {
         return s == null ? "" : s.trim();
+    }
+
+    /**
+     * El vendedor anula la venta que él cobró, y solo mientras esa caja sigue abierta.
+     * Si la caja ya cerró, la anulación queda para el administrador del negocio.
+     */
+    private void validarAnulacionDelVendedor(Long idVenta, Integer idUsuario) {
+        if (!tieneAlguno("VENDEDOR", "ROLE_VENDEDOR")) {
+            throw new IllegalArgumentException("Solo el administrador del negocio puede anular una venta confirmada.");
+        }
+        List<Map<String, Object>> filas = jdbc.queryForList("""
+                SELECT v.id_usuario, v.id_caja, c.estado AS estado_caja, c.id_usuario AS id_usuario_caja
+                FROM venta v
+                LEFT JOIN caja c ON c.id_caja = v.id_caja
+                WHERE v.id_venta = ?
+                """, idVenta);
+        if (filas.isEmpty()) {
+            throw new ResourceNotFoundException("La venta " + idVenta + " no existe");
+        }
+        Map<String, Object> fila = filas.get(0);
+        Integer dueno = ((Number) fila.get("id_usuario")).intValue();
+        if (!idUsuario.equals(dueno)) {
+            throw new IllegalArgumentException("Solo puede anular las ventas que usted cobró.");
+        }
+        Object estadoCaja = fila.get("estado_caja");
+        Object duenoCaja = fila.get("id_usuario_caja");
+        boolean cajaAbierta = "ABIERTA".equals(estadoCaja)
+                && duenoCaja != null
+                && idUsuario.equals(((Number) duenoCaja).intValue());
+        if (!cajaAbierta) {
+            throw new IllegalArgumentException(
+                    "La caja de esa venta ya está cerrada. Pida la anulación al administrador del negocio.");
+        }
+    }
+
+    private boolean tieneAlguno(String... codigos) {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        return auth != null && tiene(auth, codigos);
+    }
+
+    /** El vendedor solo consulta sus ventas. Quien administra o gerencia ve las de la tienda. */
+    private boolean soloSusVentas() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null) return false;
+        boolean vendedor = tiene(auth, "VENDEDOR", "ROLE_VENDEDOR");
+        boolean veTodaLaTienda = tiene(auth, "ADMIN_SISTEMA", "ROLE_ADMIN_SISTEMA",
+                "ADMIN_NEGOCIO", "ROLE_ADMIN_NEGOCIO", "GERENTE", "ROLE_GERENTE");
+        return vendedor && !veTodaLaTienda;
+    }
+
+    private boolean tiene(Authentication auth, String... codigos) {
+        for (GrantedAuthority autoridad : auth.getAuthorities()) {
+            for (String codigo : codigos) {
+                if (codigo.equals(autoridad.getAuthority())) return true;
+            }
+        }
+        return false;
+    }
+
+    /** Recibido y vuelto solo cuando el pago es efectivo. En otro medio quedan vacíos. */
+    private BigDecimal[] efectivoDe(VentaRequest req, BigDecimal total) {
+        String codigo = jdbc.queryForObject(
+                "SELECT codigo FROM metodo WHERE id_metodo = ?", String.class, req.idMetodo());
+        if (!"EFECTIVO".equals(codigo) || req.montoRecibido() == null) {
+            return new BigDecimal[] { null, null };
+        }
+        BigDecimal recibido = req.montoRecibido().setScale(2, RoundingMode.HALF_UP);
+        if (recibido.compareTo(total) < 0) {
+            throw new IllegalArgumentException("El monto recibido no alcanza para el total.");
+        }
+        return new BigDecimal[] { recibido, recibido.subtract(total).setScale(2, RoundingMode.HALF_UP) };
     }
 
     private Integer idUsuarioActual() {

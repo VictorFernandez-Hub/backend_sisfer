@@ -35,7 +35,7 @@ public class ProductoDTO {
     @NotNull(message = "La unidad de medida es obligatoria")
     private Integer id_unidad;
 
-    @NotNull(message = "El proveedor es obligatorio")
+    // El proveedor llega con la compra. Al crear el producto puede ir vacío.
     private Long id_proveedor;
 
     // ----- Solo lectura (para mostrar en la tabla) -----

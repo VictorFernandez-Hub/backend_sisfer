@@ -39,6 +39,11 @@ public class CompraController {
         return ResponseEntity.ok(compraService.listar());
     }
 
+    @GetMapping("/siguiente-factura")
+    public ResponseEntity<Map<String, String>> siguienteFactura() {
+        return ResponseEntity.ok(Map.of("numero", compraService.siguienteFactura()));
+    }
+
     @GetMapping("/{id}")
     public ResponseEntity<CompraDetalle> obtener(@PathVariable Long id) {
         return ResponseEntity.ok(compraService.obtener(id));
