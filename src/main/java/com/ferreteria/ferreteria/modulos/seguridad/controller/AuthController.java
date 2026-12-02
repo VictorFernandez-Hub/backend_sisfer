@@ -83,10 +83,12 @@ public class AuthController {
     public static final String CIERRE_REGISTRADO = "BITACORA_CIERRE_REGISTRADO";
     private static final String SESION_2FA_PENDIENTE = "SISFER_PENDING_2FA";
     private static final String COOKIE_DISPOSITIVO_2FA = "SISFER_TRUSTED_2FA";
+    private static final String ROL_ADMIN_SISTEMA = "ADMIN_SISTEMA";
 
     private static final int MINUTOS_VIGENCIA = 3;
     private static final int SEGUNDOS_ESPERA_REENVIO = 60;
     private static final int MAX_INTENTOS_CODIGO = 5;
+    private static final int MINUTOS_BLOQUEO_ADMIN = 15;
 
     public AuthController(AuthenticationManager authenticationManager,
             UsuarioRepository usuarioRepository,
@@ -113,18 +115,18 @@ public class AuthController {
         return ResponseEntity.ok(usuarioService.obtenerInfoActivacion(token));
     }
 
-@PostMapping("/activar")
-public ResponseEntity<?> activar(@RequestBody Map<String, String> payload) {
+    @PostMapping("/activar")
+    public ResponseEntity<?> activar(@RequestBody Map<String, String> payload) {
+        String token = payload != null ? payload.get("token") : null;
+        String clave = payload != null ? payload.get("clave") : null;
 
-    String token = payload != null ? payload.get("token") : null;
-    String clave = payload != null ? payload.get("clave") : null;
+        usuarioService.activarCuenta(token, clave);
 
-    usuarioService.activarCuenta(token, clave);
+        return ResponseEntity.ok(
+                Map.of("mensaje", "Cuenta activada correctamente.")
+        );
+    }
 
-    return ResponseEntity.ok(
-        Map.of("mensaje", "Cuenta activada correctamente.")
-    );
-}
     @PostMapping("/login")
     public ResponseEntity<?> login(@RequestBody LoginRequestDTO loginRequest,
             HttpServletRequest request,
@@ -136,19 +138,22 @@ public ResponseEntity<?> activar(@RequestBody Map<String, String> payload) {
 
         try {
             Usuario porVencer = usuarioRepository.findByCuenta(cuenta).orElse(null);
+            LocalDate hoyPeru = LocalDate.now(ZONA_PERU);
             if (porVencer != null
                     && "PLAZO_FIJO".equalsIgnoreCase(porVencer.getTipoContrato())
                     && porVencer.getFecFin() != null
-                    && porVencer.getFecFin().isBefore(LocalDate.now())
-                    && "ACTIVO".equalsIgnoreCase(porVencer.getEstado())) {
-                porVencer.setEstado("INACTIVO");
-                usuarioRepository.save(porVencer);
+                    && porVencer.getFecFin().isBefore(hoyPeru)) {
+                if ("ACTIVO".equalsIgnoreCase(porVencer.getEstado())) {
+                    porVencer.setEstado("INACTIVO");
+                    usuarioRepository.save(porVencer);
+                }
                 bitacora.registrarUsuario(porVencer.getIdUsuario(), "SEGURIDAD", "LOGIN_RECHAZADO",
                         "Intentó ingresar con el contrato vencido (" + porVencer.getFecFin()
-                                + "). La cuenta pasó a INACTIVO",
+                                + "). La cuenta quedó INACTIVA",
                         false);
                 return ResponseEntity.status(403).body(
-                        "Su contrato ha finalizado y su cuenta quedó inactiva. Comuníquese con el administrador del negocio para renovarlo.");
+                        Map.of("mensaje",
+                                "Su contrato ha expirado y su cuenta quedó inactiva. Comuníquese con el administrador del negocio para renovarlo."));
             }
 
             Authentication authentication = authenticationManager.authenticate(
@@ -159,52 +164,46 @@ public ResponseEntity<?> activar(@RequestBody Map<String, String> payload) {
                 return ResponseEntity.status(401).body("Usuario o contraseña incorrectos.");
             }
 
-            String correo = normalizar(ingresado.getEmail());
-            if (correo.isEmpty() || !correo.contains("@")) {
-                return ResponseEntity.status(403).body(
-                        "Su cuenta no tiene un correo electrónico registrado para la verificación en dos pasos. Comuníquese con el administrador.");
-            }
-
-            HttpSession session = request.getSession(true);
-
-            if (dispositivoConfiableValido(request, ingresado.getIdUsuario())) {
-                return completarInicioSesion(ingresado, authentication, session);
-            }
-
-            Desafio2FA desafio = (Desafio2FA) session.getAttribute(SESION_2FA_PENDIENTE);
-            if (desafio != null && desafio.idUsuario.equals(ingresado.getIdUsuario())
-                    && desafio.ultimoEnvio.plusSeconds(SEGUNDOS_ESPERA_REENVIO).isAfter(LocalDateTime.now())) {
-                long faltan = Duration.between(LocalDateTime.now(),
-                        desafio.ultimoEnvio.plusSeconds(SEGUNDOS_ESPERA_REENVIO)).getSeconds() + 1;
-                return ResponseEntity.status(429).body(
-                        "Ya se envió un código recientemente. Espere " + faltan + " segundos para solicitar otro.");
-            }
-
-            String codigo = String.format("%06d", RANDOM.nextInt(1_000_000));
-            Desafio2FA nuevoDesafio = new Desafio2FA(ingresado.getIdUsuario(), ingresado.getCuenta(), correo, codigo);
-
-            try {
-                correoService.enviar(
-                        ingresado.getEmail(),
-                        "Código de verificación en dos pasos - La Solución Ferretera",
-                        htmlCodigo2fa(ingresado.getNombres(), codigo));
-            } catch (Exception e) {
-                log.error("No se pudo enviar el código 2FA a {}: {}", CorreoService.ocultar(correo), e.getMessage(), e);
-                return ResponseEntity.status(502).body(
-                        "No se pudo enviar el código de verificación al correo en este momento. Intente nuevamente.");
-            }
-
-            session.setAttribute(SESION_2FA_PENDIENTE, nuevoDesafio);
-
-            AuthResponseDTO dto = new AuthResponseDTO(
-                    ingresado.getCuenta(),
-                    "Se envió un código de verificación a tu correo.",
-                    List.of(),
-                    true,
-                    CorreoService.ocultar(correo));
-            return ResponseEntity.ok(dto);
+            return iniciarFlujoPostAutenticacion(ingresado, authentication, request);
 
         } catch (org.springframework.security.authentication.LockedException e) {
+            Usuario bloqueado = usuarioRepository.findByCuenta(cuenta).orElse(null);
+            if (bloqueado != null && esAdminSistema(bloqueado)) {
+                LocalDateTime ahoraPeru = LocalDateTime.now(ZONA_PERU);
+                LocalDateTime inicioBloqueo = bloqueado.getFecModifica();
+                LocalDateTime finBloqueo = inicioBloqueo != null
+                        ? inicioBloqueo.plusMinutes(MINUTOS_BLOQUEO_ADMIN)
+                        : ahoraPeru;
+
+                if (ahoraPeru.isAfter(finBloqueo) || ahoraPeru.isEqual(finBloqueo)) {
+                    bloqueado.setEstado("ACTIVO");
+                    bloqueado.setNumIntentos((short) 0);
+                    bloqueado.setFecModifica(ahoraPeru);
+                    usuarioRepository.save(bloqueado);
+                    bitacora.registrarUsuario(bloqueado.getIdUsuario(), "SEGURIDAD", "DESBLOQUEO_TEMPORAL",
+                            "Bloqueo temporal de " + MINUTOS_BLOQUEO_ADMIN + " minutos cumplido para ADMIN_SISTEMA",
+                            true);
+
+                    try {
+                        Authentication authReintento = authenticationManager.authenticate(
+                                new UsernamePasswordAuthenticationToken(cuenta, loginRequest.getClave()));
+                        Usuario reactivado = usuarioRepository.findByCuenta(cuenta).orElse(bloqueado);
+                        return iniciarFlujoPostAutenticacion(reactivado, authReintento, request);
+                    } catch (org.springframework.security.core.AuthenticationException authEx) {
+                        return manejarFalloAutenticacion(cuenta, authEx);
+                    }
+                }
+
+                long segundosRestantes = Math.max(1, Duration.between(ahoraPeru, finBloqueo).getSeconds());
+                long minutosRestantes = (segundosRestantes + 59) / 60;
+                registrarRechazo(cuenta,
+                        "Intentó ingresar con la cuenta ADMIN_SISTEMA bloqueada temporalmente ("
+                                + minutosRestantes + " min restantes)");
+                return ResponseEntity.status(403).body(
+                        "Usuario bloqueado por intentos fallidos. Intente nuevamente en "
+                                + minutosRestantes + (minutosRestantes == 1 ? " minuto." : " minutos."));
+            }
+
             registrarRechazo(cuenta, "Intentó ingresar con la cuenta BLOQUEADA");
             return ResponseEntity.status(403).body(
                     "Usuario bloqueado. Comunícate con el área de sistemas para la revisión.");
@@ -213,26 +212,95 @@ public ResponseEntity<?> activar(@RequestBody Map<String, String> payload) {
             return ResponseEntity.status(403).body(
                     "Usuario inactivo. Comunícate con el administrador del negocio.");
         } catch (org.springframework.security.core.AuthenticationException e) {
-            Usuario fallido = usuarioRepository.findByCuenta(cuenta).orElse(null);
-            if (fallido != null && "ACTIVO".equalsIgnoreCase(fallido.getEstado())) {
-                int intentos = (fallido.getNumIntentos() == null ? 0 : fallido.getNumIntentos()) + 1;
-                fallido.setNumIntentos((short) intentos);
-                if (intentos >= 3) {
-                    fallido.setEstado("BLOQUEADO");
-                    usuarioRepository.save(fallido);
-                    bitacora.registrarUsuario(fallido.getIdUsuario(), "SEGURIDAD", "BLOQUEO",
-                            "Cuenta bloqueada por 3 intentos fallidos de contraseña", false);
-                    return ResponseEntity.status(403).body(
-                            "Usuario bloqueado por intentos fallidos. Comunícate con el área de sistemas.");
-                }
-                usuarioRepository.save(fallido);
-                bitacora.registrarUsuario(fallido.getIdUsuario(), "SEGURIDAD", "LOGIN_FALLIDO",
-                        "Contraseña incorrecta. Intento " + intentos + " de 3", false);
-                return ResponseEntity.status(401).body(
-                        "Contraseña incorrecta. Intento " + intentos + " de 3.");
-            }
-            return ResponseEntity.status(401).body("Usuario o contraseña incorrectos.");
+            return manejarFalloAutenticacion(cuenta, e);
         }
+    }
+
+    private ResponseEntity<?> iniciarFlujoPostAutenticacion(Usuario ingresado,
+            Authentication authentication,
+            HttpServletRequest request) {
+        String correo = normalizar(ingresado.getEmail());
+        if (correo.isEmpty() || !correo.contains("@")) {
+            return ResponseEntity.status(403).body(
+                    "Su cuenta no tiene un correo electrónico registrado para la verificación en dos pasos. Comuníquese con el administrador.");
+        }
+
+        HttpSession session = request.getSession(true);
+
+        if (dispositivoConfiableValido(request, ingresado.getIdUsuario())) {
+            return completarInicioSesion(ingresado, authentication, session);
+        }
+
+        Desafio2FA desafio = (Desafio2FA) session.getAttribute(SESION_2FA_PENDIENTE);
+        if (desafio != null && desafio.idUsuario.equals(ingresado.getIdUsuario())
+                && desafio.ultimoEnvio.plusSeconds(SEGUNDOS_ESPERA_REENVIO).isAfter(LocalDateTime.now())) {
+            long faltan = Duration.between(LocalDateTime.now(),
+                    desafio.ultimoEnvio.plusSeconds(SEGUNDOS_ESPERA_REENVIO)).getSeconds() + 1;
+            return ResponseEntity.status(429).body(
+                    "Ya se envió un código recientemente. Espere " + faltan + " segundos para solicitar otro.");
+        }
+
+        String codigo = String.format("%06d", RANDOM.nextInt(1_000_000));
+        Desafio2FA nuevoDesafio = new Desafio2FA(ingresado.getIdUsuario(), ingresado.getCuenta(), correo, codigo);
+
+        try {
+            correoService.enviar(
+                    ingresado.getEmail(),
+                    "Código de verificación en dos pasos - La Solución Ferretera",
+                    htmlCodigo2fa(ingresado.getNombres(), codigo));
+        } catch (Exception e) {
+            log.error("No se pudo enviar el código 2FA a {}: {}", CorreoService.ocultar(correo), e.getMessage(), e);
+            return ResponseEntity.status(502).body(
+                    "No se pudo enviar el código de verificación al correo en este momento. Intente nuevamente.");
+        }
+
+        session.setAttribute(SESION_2FA_PENDIENTE, nuevoDesafio);
+
+        AuthResponseDTO dto = new AuthResponseDTO(
+                ingresado.getCuenta(),
+                "Se envió un código de verificación a tu correo.",
+                List.of(),
+                true,
+                CorreoService.ocultar(correo));
+        return ResponseEntity.ok(dto);
+    }
+
+    private ResponseEntity<?> manejarFalloAutenticacion(String cuenta,
+            org.springframework.security.core.AuthenticationException e) {
+        Usuario fallido = usuarioRepository.findByCuenta(cuenta).orElse(null);
+        if (fallido != null && "ACTIVO".equalsIgnoreCase(fallido.getEstado())) {
+            int intentos = (fallido.getNumIntentos() == null ? 0 : fallido.getNumIntentos()) + 1;
+            fallido.setNumIntentos((short) intentos);
+            if (intentos >= 3) {
+                fallido.setEstado("BLOQUEADO");
+                fallido.setFecModifica(LocalDateTime.now(ZONA_PERU));
+                usuarioRepository.save(fallido);
+                if (esAdminSistema(fallido)) {
+                    bitacora.registrarUsuario(fallido.getIdUsuario(), "SEGURIDAD", "BLOQUEO_TEMPORAL",
+                            "Cuenta ADMIN_SISTEMA bloqueada por " + MINUTOS_BLOQUEO_ADMIN
+                                    + " minutos tras 3 intentos fallidos de contraseña",
+                            false);
+                    return ResponseEntity.status(403).body(
+                            "Usuario bloqueado por intentos fallidos durante " + MINUTOS_BLOQUEO_ADMIN + " minutos.");
+                }
+                bitacora.registrarUsuario(fallido.getIdUsuario(), "SEGURIDAD", "BLOQUEO",
+                        "Cuenta bloqueada por 3 intentos fallidos de contraseña", false);
+                return ResponseEntity.status(403).body(
+                        "Usuario bloqueado por intentos fallidos. Comunícate con el área de sistemas.");
+            }
+            usuarioRepository.save(fallido);
+            bitacora.registrarUsuario(fallido.getIdUsuario(), "SEGURIDAD", "LOGIN_FALLIDO",
+                    "Contraseña incorrecta. Intento " + intentos + " de 3", false);
+            return ResponseEntity.status(401).body(
+                    "Contraseña incorrecta. Intento " + intentos + " de 3.");
+        }
+        return ResponseEntity.status(401).body("Usuario o contraseña incorrectos.");
+    }
+
+    private boolean esAdminSistema(Usuario usuario) {
+        return usuario != null
+                && usuario.getRol() != null
+                && ROL_ADMIN_SISTEMA.equalsIgnoreCase(usuario.getRol().getCodigo());
     }
 
     @PostMapping("/verificar-2fa")
@@ -438,8 +506,7 @@ public ResponseEntity<?> activar(@RequestBody Map<String, String> payload) {
         return ResponseEntity.ok("Sesión cerrada exitosamente");
     }
 
-    // ===================== VALIDAR CUENTA, RECORDAR CORREO Y RECUPERACIÓN
-    // =====================
+    // ===================== VALIDAR CUENTA, RECORDAR CORREO Y RECUPERACIÓN =====================
 
     @GetMapping("/validar-cuenta")
     public ResponseEntity<?> validarCuenta(@RequestParam String cuenta) {
@@ -467,6 +534,14 @@ public ResponseEntity<?> activar(@RequestBody Map<String, String> payload) {
         }
 
         Usuario usuario = encontrados.get(0);
+        LocalDate hoyPeru = LocalDate.now(ZONA_PERU);
+        if ("PLAZO_FIJO".equalsIgnoreCase(usuario.getTipoContrato())
+                && usuario.getFecFin() != null
+                && usuario.getFecFin().isBefore(hoyPeru)) {
+            return ResponseEntity.status(403)
+                    .body(Map.of("mensaje", "Su contrato ha expirado. Comuníquese con el administrador del negocio."));
+        }
+
         String correo = normalizar(usuario.getEmail());
         String correoEnmascarado = (!correo.isEmpty() && correo.contains("@"))
                 ? CorreoService.ocultar(correo)
@@ -497,6 +572,18 @@ public ResponseEntity<?> activar(@RequestBody Map<String, String> payload) {
         }
 
         Usuario usuario = encontrados.get(0);
+        String estadoActual = usuario.getEstado() == null ? "" : usuario.getEstado().trim().toUpperCase();
+        if ("BLOQUEADO".equals(estadoActual)) {
+            return ResponseEntity.status(423)
+                    .body(Map.of("mensaje",
+                            "Su cuenta está bloqueada. Debe ser activada o rehabilitada antes de solicitar un código de recuperación."));
+        }
+        if (!"ACTIVO".equals(estadoActual)) {
+            return ResponseEntity.status(403)
+                    .body(Map.of("mensaje",
+                            "La cuenta está inactiva y debe ser activada antes de solicitar un código de recuperación."));
+        }
+
         String correo = normalizar(usuario.getEmail());
         if (correo.isEmpty() || !correo.contains("@")) {
             return ResponseEntity.status(404)
@@ -533,9 +620,29 @@ public ResponseEntity<?> activar(@RequestBody Map<String, String> payload) {
         }
 
         Usuario usuario = usuarios.get(0);
-        if (!"ACTIVO".equalsIgnoreCase(usuario.getEstado())) {
+        String estadoActual = usuario.getEstado() == null ? "" : usuario.getEstado().trim().toUpperCase();
+
+        if ("BLOQUEADO".equals(estadoActual)) {
+            return ResponseEntity.status(423)
+                    .body(Map.of("mensaje",
+                            "Su cuenta está bloqueada. Debe ser activada o rehabilitada antes de solicitar un código de recuperación."));
+        }
+
+        if (!"ACTIVO".equals(estadoActual)) {
             return ResponseEntity.status(403)
-                    .body(Map.of("mensaje", "La cuenta no está activa para recuperar la contraseña."));
+                    .body(Map.of("mensaje",
+                            "La cuenta está inactiva y debe ser activada antes de solicitar un código de recuperación."));
+        }
+
+        LocalDate hoyPeru = LocalDate.now(ZONA_PERU);
+        if ("PLAZO_FIJO".equalsIgnoreCase(usuario.getTipoContrato())
+                && usuario.getFecFin() != null
+                && usuario.getFecFin().isBefore(hoyPeru)) {
+            usuario.setEstado("INACTIVO");
+            usuarioRepository.save(usuario);
+            return ResponseEntity.status(403)
+                    .body(Map.of("mensaje",
+                            "Su contrato ha expirado y la cuenta está inactiva. Comuníquese con el administrador del negocio."));
         }
 
         String email = normalizar(usuario.getEmail());
@@ -668,49 +775,45 @@ public ResponseEntity<?> activar(@RequestBody Map<String, String> payload) {
     }
 
     private static String htmlCodigo2fa(String nombres, String codigo) {
+        String nombreSeguro = (nombres == null || nombres.isBlank()) ? "Usuario" : nombres.trim();
         return """
                 <div style="background:#f4f4f5; padding:32px 12px; font-family:Arial, sans-serif;">
                   <div style="max-width:460px; margin:auto; background:#ffffff; border-radius:12px; overflow:hidden; box-shadow:0 2px 8px rgba(0,0,0,.06);">
                     <div style="background:#f97316; padding:22px 28px; text-align:center;">
-                      <div style="color:#fff; font-size:13px; letter-spacing:2px;">LA SOLUCIÓN</div>
-                      <div style="color:#fff; font-size:22px; font-weight:bold;">Ferretera</div>
+                      <h2 style="margin:0; color:#ffffff; font-size:20px;">La Solución Ferretera</h2>
                     </div>
-                    <div style="padding:32px 28px; color:#1f2937;">
-                      <p style="margin:0 0 8px;">Hola <strong>%s</strong>,</p>
-                      <p style="margin:0 0 20px; color:#4b5563;">Usa este código para completar tu inicio de sesión en dos pasos.</p>
-                      <div style="background:#fff7ed; border:1px dashed #f97316; border-radius:10px; text-align:center; padding:18px;">
-                        <div style="font-size:12px; color:#9a3412; letter-spacing:1px;">CÓDIGO DE ACCESO</div>
-                        <div style="font-size:32px; font-weight:bold; letter-spacing:8px; color:#ea580c; margin-top:6px;">%s</div>
+                    <div style="padding:28px; color:#1f2937; font-size:14px; line-height:1.6;">
+                      <p style="margin-top:0;">Hola <strong>%s</strong>,</p>
+                      <p>Tu código de verificación en dos pasos es:</p>
+                      <div style="text-align:center; margin:24px 0;">
+                        <span style="display:inline-block; background:#fff7ed; border:1px solid #fdba74; color:#c2410c; font-size:28px; font-weight:bold; letter-spacing:6px; padding:12px 24px; border-radius:8px;">%s</span>
                       </div>
-                      <p style="margin:20px 0 0; font-size:13px; color:#6b7280;">Este código vence en %d minutos.</p>
+                      <p style="margin-bottom:0; color:#6b7280; font-size:12px;">Este código vence en %d minutos. Si no solicitaste este ingreso, comunícate con el administrador.</p>
                     </div>
                   </div>
                 </div>
-                """
-                .formatted(nombres, codigo, MINUTOS_VIGENCIA);
+                """.formatted(nombreSeguro, codigo, MINUTOS_VIGENCIA);
     }
 
     private static String htmlCodigo(String nombres, String codigo) {
+        String nombreSeguro = (nombres == null || nombres.isBlank()) ? "Usuario" : nombres.trim();
         return """
                 <div style="background:#f4f4f5; padding:32px 12px; font-family:Arial, sans-serif;">
                   <div style="max-width:460px; margin:auto; background:#ffffff; border-radius:12px; overflow:hidden; box-shadow:0 2px 8px rgba(0,0,0,.06);">
-                    <div style="background:#f97316; padding:22px 28px; text-align:center;">
-                      <div style="color:#fff; font-size:13px; letter-spacing:2px;">LA SOLUCIÓN</div>
-                      <div style="color:#fff; font-size:22px; font-weight:bold;">Ferretera</div>
+                    <div style="background:#1a1a1a; padding:22px 28px; text-align:center;">
+                      <h2 style="margin:0; color:#f97316; font-size:20px;">La Solución Ferretera</h2>
                     </div>
-                    <div style="padding:32px 28px; color:#1f2937;">
-                      <p style="margin:0 0 8px;">Hola <strong>%s</strong>,</p>
-                      <p style="margin:0 0 20px; color:#4b5563;">Recibimos una solicitud para restablecer tu contraseña. Ingresa este código en la pantalla:</p>
-                      <div style="background:#fff7ed; border:1px dashed #f97316; border-radius:10px; text-align:center; padding:18px;">
-                        <div style="font-size:12px; color:#9a3412; letter-spacing:1px;">CÓDIGO DE VERIFICACIÓN</div>
-                        <div style="font-size:32px; font-weight:bold; letter-spacing:8px; color:#ea580c; margin-top:6px;">%s</div>
+                    <div style="padding:28px; color:#1f2937; font-size:14px; line-height:1.6;">
+                      <p style="margin-top:0;">Hola <strong>%s</strong>,</p>
+                      <p>Utiliza el siguiente código para recuperar tu contraseña:</p>
+                      <div style="text-align:center; margin:24px 0;">
+                        <span style="display:inline-block; background:#f4f4f5; border:1px solid #d4d4d8; color:#111827; font-size:28px; font-weight:bold; letter-spacing:6px; padding:12px 24px; border-radius:8px;">%s</span>
                       </div>
-                      <p style="margin:20px 0 0; font-size:13px; color:#6b7280;">Este código vence en %d minutos. Si no lo solicitaste, ignora este mensaje.</p>
+                      <p style="margin-bottom:0; color:#6b7280; font-size:12px;">Este código vence en %d minutos. Si no solicitaste este cambio, ignora este mensaje.</p>
                     </div>
                   </div>
                 </div>
-                """
-                .formatted(nombres, codigo, MINUTOS_VIGENCIA);
+                """.formatted(nombreSeguro, codigo, MINUTOS_VIGENCIA);
     }
 
     private static class Desafio2FA {
@@ -718,8 +821,8 @@ public ResponseEntity<?> activar(@RequestBody Map<String, String> payload) {
         final String cuenta;
         final String email;
         final String codigo;
-        final LocalDateTime vence;
         final LocalDateTime ultimoEnvio;
+        final LocalDateTime vence;
         final AtomicInteger fallos = new AtomicInteger(0);
 
         Desafio2FA(Integer idUsuario, String cuenta, String email, String codigo) {
@@ -727,9 +830,8 @@ public ResponseEntity<?> activar(@RequestBody Map<String, String> payload) {
             this.cuenta = cuenta;
             this.email = email;
             this.codigo = codigo;
-            LocalDateTime ahora = LocalDateTime.now();
-            this.ultimoEnvio = ahora;
-            this.vence = ahora.plusMinutes(MINUTOS_VIGENCIA);
+            this.ultimoEnvio = LocalDateTime.now();
+            this.vence = this.ultimoEnvio.plusMinutes(MINUTOS_VIGENCIA);
         }
 
         Desafio2FA conNuevoCodigo(String nuevoCodigo) {
@@ -739,17 +841,16 @@ public ResponseEntity<?> activar(@RequestBody Map<String, String> payload) {
 
     private static class CodigoRecuperacion {
         final String codigo;
-        final LocalDateTime vence;
-        final LocalDateTime creado;
         final Integer idUsuario;
+        final LocalDateTime creado;
+        final LocalDateTime vence;
         final AtomicInteger fallos = new AtomicInteger(0);
 
         CodigoRecuperacion(String codigo, Integer idUsuario) {
             this.codigo = codigo;
             this.idUsuario = idUsuario;
-            LocalDateTime ahora = LocalDateTime.now();
-            this.creado = ahora;
-            this.vence = ahora.plusMinutes(MINUTOS_VIGENCIA);
+            this.creado = LocalDateTime.now();
+            this.vence = this.creado.plusMinutes(MINUTOS_VIGENCIA);
         }
     }
 }
