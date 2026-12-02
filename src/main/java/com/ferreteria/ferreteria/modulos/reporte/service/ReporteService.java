@@ -149,11 +149,26 @@ public class ReporteService {
                 inicio(r), fin(r));
     }
 
-    /** No depende de fechas: muestra cómo está el stock ahora. Primero lo agotado. */
+    /**
+     * No depende de fechas: muestra cómo está el stock ahora. Primero lo agotado.
+     * Lee las tablas directamente (misma regla que la vista v_alerta_stock y que Productos),
+     * porque en la base publicada la vista no responde y tumbaba todo el reporte.
+     */
     public List<AlertaStock> alertasStock() {
         return jdbc.query("""
                 SELECT codigo, nombre, categoria, marca, stock_actual, stock_minimo, nivel_alerta
-                FROM v_alerta_stock
+                FROM (
+                    SELECT p.codigo, p.nombre, c.nombre AS categoria, m.nombre AS marca,
+                           COALESCE(p.stock_actual, 0) AS stock_actual,
+                           COALESCE(p.stock_minimo, 0) AS stock_minimo,
+                           CASE WHEN COALESCE(p.stock_actual, 0) <= 0 THEN 'AGOTADO'
+                                ELSE 'STOCK_MINIMO' END AS nivel_alerta
+                    FROM producto p
+                    LEFT JOIN categoria c ON c.id_categoria = p.id_categoria
+                    LEFT JOIN marca m ON m.id_marca = p.id_marca
+                    WHERE p.estado = 'ACTIVO'
+                      AND COALESCE(p.stock_actual, 0) <= COALESCE(p.stock_minimo, 0)
+                ) a
                 ORDER BY CASE nivel_alerta WHEN 'AGOTADO' THEN 0 ELSE 1 END, nombre
                 """,
                 (rs, i) -> new AlertaStock(rs.getString("codigo"), rs.getString("nombre"),
