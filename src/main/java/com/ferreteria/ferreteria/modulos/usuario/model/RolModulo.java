@@ -14,4 +14,7 @@ public class RolModulo {
 
     @Id
     private String modulo;
+
+    @Column(name = "puede_editar", nullable = false)
+    private boolean puedeEditar = true;
 }

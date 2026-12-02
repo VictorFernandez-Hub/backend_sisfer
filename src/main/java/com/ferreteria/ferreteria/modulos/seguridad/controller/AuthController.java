@@ -25,6 +25,8 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
+import org.springframework.security.web.context.SecurityContextRepository;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -57,6 +59,7 @@ public class AuthController {
     private final BitacoraRepository bitacoraRepository;
     private final BitacoraService bitacora;
     private final UserDetailsServiceImpl userDetailsService;
+    private final SecurityContextRepository contextos = new HttpSessionSecurityContextRepository();
 
     @Value("${app.2fa.device-secret:sisfer-2fa-device-secret-key-2026}")
     private String deviceSecret;
@@ -137,7 +140,7 @@ public class AuthController {
 
             // Si este equipo/navegador ya está marcado como confiable para este usuario, entra directo
             if (dispositivoConfiableValido(request, ingresado.getIdUsuario())) {
-                return completarInicioSesion(ingresado, authentication, session);
+                return completarInicioSesion(ingresado, authentication, request, response);
             }
 
             // De lo contrario, NO se abre el SecurityContext todavía: se exige código por correo
@@ -260,7 +263,7 @@ public class AuthController {
             agregarCookieDispositivoConfiable(response, usuario.getIdUsuario());
         }
 
-        return completarInicioSesion(usuario, authentication, session);
+        return completarInicioSesion(usuario, authentication, request, response);
     }
 
     @PostMapping("/reenviar-2fa")
@@ -298,7 +301,8 @@ public class AuthController {
 
     private ResponseEntity<AuthResponseDTO> completarInicioSesion(Usuario usuario,
                                                                    Authentication authentication,
-                                                                   HttpSession session) {
+                                                                   HttpServletRequest request,
+                                                                   HttpServletResponse response) {
         usuario.setNumIntentos((short) 0);
         usuarioRepository.save(usuario);
 
@@ -310,10 +314,13 @@ public class AuthController {
         securityContext.setAuthentication(authentication);
         SecurityContextHolder.setContext(securityContext);
 
-        session.setAttribute(
-                HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY,
-                securityContext
-        );
+        // Cambia solo la cookie de este navegador. La sesión de otro equipo sigue abierta.
+        request.changeSessionId();
+        HttpSession session = request.getSession(false);
+        if (session != null) {
+            session.removeAttribute(SESION_2FA_PENDIENTE);
+        }
+        contextos.saveContext(securityContext, request, response);
 
         List<String> roles = authentication.getAuthorities().stream()
                 .map(GrantedAuthority::getAuthority)
@@ -383,6 +390,29 @@ public class AuthController {
         } catch (Exception e) {
             throw new IllegalStateException("Error al firmar token de dispositivo confiable", e);
         }
+    }
+
+    /** Vuelve a leer el rol en la base y lo deja en la sesión abierta. No pide cerrar sesión. */
+    @GetMapping("/renovar-permisos")
+    public ResponseEntity<AuthResponseDTO> renovarPermisos(HttpServletRequest request,
+                                                            HttpServletResponse response) {
+        Authentication actual = SecurityContextHolder.getContext().getAuthentication();
+        if (actual == null || !actual.isAuthenticated()
+                || "anonymousUser".equals(String.valueOf(actual.getPrincipal()))) {
+            return ResponseEntity.status(401).build();
+        }
+        UserDetails details = userDetailsService.loadUserByUsername(actual.getName());
+        Authentication nueva = new UsernamePasswordAuthenticationToken(
+                details, actual.getCredentials(), details.getAuthorities());
+        SecurityContext contexto = SecurityContextHolder.createEmptyContext();
+        contexto.setAuthentication(nueva);
+        SecurityContextHolder.setContext(contexto);
+        contextos.saveContext(contexto, request, response);
+        List<String> roles = details.getAuthorities().stream()
+                .map(GrantedAuthority::getAuthority)
+                .collect(Collectors.toList());
+        return ResponseEntity.ok(new AuthResponseDTO(
+                actual.getName(), "Permisos actualizados", roles, false, null));
     }
 
     @PostMapping("/logout")
