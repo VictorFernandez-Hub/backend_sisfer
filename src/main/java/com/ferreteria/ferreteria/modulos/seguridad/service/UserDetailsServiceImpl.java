@@ -39,7 +39,11 @@ public class UserDetailsServiceImpl implements UserDetailsService {
             // Módulos asignados al rol en "Roles y accesos": MOD_VENTAS, MOD_COMPRAS, etc.
             // Así un rol creado desde la pantalla funciona sin tocar el código (ver SecurityConfig).
             for (RolModulo rm : rolModuloRepository.findByIdRol(usuario.getRol().getIdRol())) {
-                authorities.add(new SimpleGrantedAuthority("MOD_" + rm.getModulo().toUpperCase()));
+                String codigo = rm.getModulo().toUpperCase();
+                authorities.add(new SimpleGrantedAuthority("MOD_" + codigo));
+                if (rm.isPuedeEditar()) {
+                    authorities.add(new SimpleGrantedAuthority("MOD_" + codigo + "_EDIT"));
+                }
             }
         }
 

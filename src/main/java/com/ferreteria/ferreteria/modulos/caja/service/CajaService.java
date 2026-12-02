@@ -51,8 +51,9 @@ import java.util.Set;
 public class CajaService {
 
     private static final Set<String> ROLES_SUPERVISOR = Set.of(
-            "ROLE_ADMIN_NEGOCIO", "ADMIN_NEGOCIO", "ROLE_ADMIN_SISTEMA", "ADMIN_SISTEMA");
-    private static final Set<String> ROLES_CONSULTA_TOTAL = Set.of("ROLE_GERENTE", "GERENTE");
+            "ROLE_ADMIN_NEGOCIO", "ADMIN_NEGOCIO");
+    private static final Set<String> ROLES_CONSULTA_TOTAL = Set.of(
+            "ROLE_GERENTE", "GERENTE", "ROLE_ADMIN_SISTEMA", "ADMIN_SISTEMA");
     private static final BigDecimal FONDO_MAXIMO_POR_DEFECTO = new BigDecimal("2000.00");
     private static final BigDecimal MOVIMIENTO_MAXIMO = new BigDecimal("50000.00");
     private static final DateTimeFormatter FECHA = DateTimeFormatter.ofPattern("dd/MM/yyyy");

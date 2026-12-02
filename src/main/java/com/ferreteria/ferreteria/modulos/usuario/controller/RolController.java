@@ -26,7 +26,7 @@ public class RolController {
      */
     public static final Set<String> MODULOS_ASIGNABLES = Set.of(
             "CLIENTES", "PRODUCTOS", "PROVEEDORES", "VENTAS", "COBROS", "COMPRAS", "INVENTARIO", "KARDEX",
-            "USUARIOS", "ROLES", "BITACORA");
+            "REPORTES", "USUARIOS", "ROLES", "BITACORA");
 
     private final RolRepository rolRepository;
     private final RolModuloRepository rolModuloRepository;
@@ -129,11 +129,20 @@ public class RolController {
         List<String> guardados = new ArrayList<>();
         if (modulos instanceof List<?> lista) {
             for (Object m : lista) {
-                String modulo = String.valueOf(m).trim().toUpperCase();
-                if (!MODULOS_ASIGNABLES.contains(modulo) || guardados.contains(modulo)) continue; // Ignora desconocidos
+                String modulo;
+                boolean editar = true;
+                if (m instanceof Map<?, ?> mapa) {
+                    modulo = String.valueOf(mapa.get("codigo")).trim().toUpperCase();
+                    Object marca = mapa.get("editar");
+                    editar = Boolean.TRUE.equals(marca) || "true".equalsIgnoreCase(String.valueOf(marca));
+                } else {
+                    modulo = String.valueOf(m).trim().toUpperCase();
+                }
+                if (!MODULOS_ASIGNABLES.contains(modulo) || guardados.contains(modulo)) continue;
                 RolModulo rm = new RolModulo();
                 rm.setIdRol(idRol);
                 rm.setModulo(modulo);
+                rm.setPuedeEditar(editar);
                 rolModuloRepository.save(rm);
                 guardados.add(modulo);
             }
@@ -149,8 +158,9 @@ public class RolController {
         mapa.put("nombre", rol.getNombre());
         mapa.put("descripcion", rol.getDescripcion());
         mapa.put("estado", rol.getEstado());
-        mapa.put("modulos", rolModuloRepository.findByIdRol(rol.getIdRol())
-                .stream().map(RolModulo::getModulo).toList());
+        List<RolModulo> asignados = rolModuloRepository.findByIdRol(rol.getIdRol());
+        mapa.put("modulos", asignados.stream().map(RolModulo::getModulo).toList());
+        mapa.put("edicion", asignados.stream().filter(RolModulo::isPuedeEditar).map(RolModulo::getModulo).toList());
         return mapa;
     }
 }

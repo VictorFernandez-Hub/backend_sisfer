@@ -47,8 +47,17 @@ public class SecurityConfig {
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http, BitacoraService bitacora) throws Exception {
         var escribeProducto = new WebExpressionAuthorizationManager(
-                "hasAnyAuthority('ADMIN_SISTEMA','ROLE_ADMIN_SISTEMA','ADMIN_NEGOCIO','ROLE_ADMIN_NEGOCIO','ALMACENERO','ROLE_ALMACENERO')"
-                        + " or (hasAuthority('MOD_PRODUCTOS') and !hasAnyAuthority('VENDEDOR','ROLE_VENDEDOR'))");
+                "hasAnyAuthority('ADMIN_NEGOCIO','ROLE_ADMIN_NEGOCIO','ALMACENERO','ROLE_ALMACENERO','MOD_PRODUCTOS_EDIT')");
+        var escribeCliente = new WebExpressionAuthorizationManager(
+                "hasAnyAuthority('ADMIN_NEGOCIO','ROLE_ADMIN_NEGOCIO','VENDEDOR','ROLE_VENDEDOR','MOD_CLIENTES_EDIT')");
+        var escribeProveedor = new WebExpressionAuthorizationManager(
+                "hasAnyAuthority('ADMIN_NEGOCIO','ROLE_ADMIN_NEGOCIO','ALMACENERO','ROLE_ALMACENERO','MOD_PROVEEDORES_EDIT')");
+        var escribeCobro = new WebExpressionAuthorizationManager(
+                "hasAnyAuthority('ADMIN_NEGOCIO','ROLE_ADMIN_NEGOCIO','MOD_COBROS_EDIT')");
+        var escribeVenta = new WebExpressionAuthorizationManager(
+                "hasAnyAuthority('ADMIN_NEGOCIO','ROLE_ADMIN_NEGOCIO','VENDEDOR','ROLE_VENDEDOR','MOD_VENTAS_EDIT')");
+        var escribeCompra = new WebExpressionAuthorizationManager(
+                "hasAnyAuthority('ADMIN_NEGOCIO','ROLE_ADMIN_NEGOCIO','ALMACENERO','ROLE_ALMACENERO','MOD_COMPRAS_EDIT')");
         http
             .cors(Customizer.withDefaults())
             .csrf(csrf -> csrf.disable())
@@ -71,18 +80,26 @@ public class SecurityConfig {
                 .requestMatchers("/api/bitacora/**")
                     .hasAnyAuthority("ADMIN_SISTEMA", "ROLE_ADMIN_SISTEMA", "MOD_BITACORA")
 
-                .requestMatchers("/api/clientes/**").authenticated()
+                .requestMatchers(HttpMethod.GET, "/api/clientes/**").authenticated()
+                .requestMatchers(HttpMethod.POST, "/api/clientes/**").access(escribeCliente)
+                .requestMatchers(HttpMethod.PUT, "/api/clientes/**").access(escribeCliente)
+                .requestMatchers(HttpMethod.PATCH, "/api/clientes/**").access(escribeCliente)
+                .requestMatchers(HttpMethod.DELETE, "/api/clientes/**").access(escribeCliente)
                 // Alta e inactivación de categoría, marca y unidad: quien registra productos
                 .requestMatchers(HttpMethod.POST, "/api/productos/categorias", "/api/productos/marcas", "/api/productos/unidades")
-                    .hasAnyAuthority("ADMIN_SISTEMA", "ROLE_ADMIN_SISTEMA", "ADMIN_NEGOCIO", "ROLE_ADMIN_NEGOCIO", "ALMACENERO", "ROLE_ALMACENERO", "MOD_PRODUCTOS")
+                    .access(escribeProducto)
                 .requestMatchers(HttpMethod.PATCH, "/api/productos/categorias/**", "/api/productos/marcas/**", "/api/productos/unidades/**")
-                    .hasAnyAuthority("ADMIN_SISTEMA", "ROLE_ADMIN_SISTEMA", "ADMIN_NEGOCIO", "ROLE_ADMIN_NEGOCIO", "ALMACENERO", "ROLE_ALMACENERO", "MOD_PRODUCTOS")
+                    .access(escribeProducto)
                 .requestMatchers(HttpMethod.GET, "/api/productos/**", "/api/inventario/**").authenticated()
                 .requestMatchers(HttpMethod.POST, "/api/productos/**").access(escribeProducto)
                 .requestMatchers(HttpMethod.PUT, "/api/productos/**").access(escribeProducto)
                 .requestMatchers(HttpMethod.PATCH, "/api/productos/**").access(escribeProducto)
                 .requestMatchers(HttpMethod.DELETE, "/api/productos/**").access(escribeProducto)
-                .requestMatchers("/api/proveedores/**").authenticated()
+                .requestMatchers(HttpMethod.GET, "/api/proveedores/**").authenticated()
+                .requestMatchers(HttpMethod.POST, "/api/proveedores/**").access(escribeProveedor)
+                .requestMatchers(HttpMethod.PUT, "/api/proveedores/**").access(escribeProveedor)
+                .requestMatchers(HttpMethod.PATCH, "/api/proveedores/**").access(escribeProveedor)
+                .requestMatchers(HttpMethod.DELETE, "/api/proveedores/**").access(escribeProveedor)
                 .requestMatchers("/api/consulta/**").authenticated()
 
                 // MOD_xxx = módulo asignado al rol en "Roles y accesos" (UserDetailsServiceImpl).
@@ -90,25 +107,20 @@ public class SecurityConfig {
                 // El gerente solo consulta ventas (permiso VTA_VER). El administrador del sistema tiene acceso total.
                 // El mostrador lee el celular y las cuentas. Solo el administrador las cambia.
                 .requestMatchers(HttpMethod.GET, "/api/cobros/datos").authenticated()
-                .requestMatchers("/api/cobros/**")
-                    .hasAnyAuthority("ADMIN_SISTEMA", "ROLE_ADMIN_SISTEMA", "ADMIN_NEGOCIO", "ROLE_ADMIN_NEGOCIO", "MOD_COBROS")
-                // Caja del turno: la abre y cierra quien cobra. El gerente solo consulta el historial
+                .requestMatchers(HttpMethod.GET, "/api/cobros/**").hasAnyAuthority("ADMIN_SISTEMA", "ROLE_ADMIN_SISTEMA", "ADMIN_NEGOCIO", "ROLE_ADMIN_NEGOCIO", "GERENTE", "ROLE_GERENTE", "MOD_COBROS")
+                .requestMatchers("/api/cobros/**").access(escribeCobro)
+                // Caja del turno: la abre y cierra quien cobra. Gerente y administrador del sistema solo consultan
                 .requestMatchers(HttpMethod.GET, "/api/caja/**")
                     .hasAnyAuthority("ADMIN_SISTEMA", "ROLE_ADMIN_SISTEMA", "ADMIN_NEGOCIO", "ROLE_ADMIN_NEGOCIO", "VENDEDOR", "ROLE_VENDEDOR", "GERENTE", "ROLE_GERENTE", "MOD_VENTAS")
-                .requestMatchers("/api/caja/**")
-                    .hasAnyAuthority("ADMIN_SISTEMA", "ROLE_ADMIN_SISTEMA", "ADMIN_NEGOCIO", "ROLE_ADMIN_NEGOCIO", "VENDEDOR", "ROLE_VENDEDOR", "MOD_VENTAS")
+                .requestMatchers("/api/caja/**").access(escribeVenta)
                 .requestMatchers(HttpMethod.GET, "/api/ventas/**")
                     .hasAnyAuthority("ADMIN_SISTEMA", "ROLE_ADMIN_SISTEMA", "ADMIN_NEGOCIO", "ROLE_ADMIN_NEGOCIO", "VENDEDOR", "ROLE_VENDEDOR", "GERENTE", "ROLE_GERENTE", "MOD_VENTAS")
-                .requestMatchers("/api/ventas/**")
-                    .hasAnyAuthority("ADMIN_SISTEMA", "ROLE_ADMIN_SISTEMA", "ADMIN_NEGOCIO", "ROLE_ADMIN_NEGOCIO", "VENDEDOR", "ROLE_VENDEDOR", "MOD_VENTAS")
-                // El gerente solo consulta las compras; registrar, confirmar y anular queda para los demás
+                .requestMatchers("/api/ventas/**").access(escribeVenta)
                 .requestMatchers(HttpMethod.GET, "/api/compras/**")
                     .hasAnyAuthority("ADMIN_SISTEMA", "ROLE_ADMIN_SISTEMA", "ADMIN_NEGOCIO", "ROLE_ADMIN_NEGOCIO", "ALMACENERO", "ROLE_ALMACENERO", "GERENTE", "ROLE_GERENTE", "MOD_COMPRAS")
-                .requestMatchers("/api/compras/**")
-                    .hasAnyAuthority("ADMIN_SISTEMA", "ROLE_ADMIN_SISTEMA", "ADMIN_NEGOCIO", "ROLE_ADMIN_NEGOCIO", "ALMACENERO", "ROLE_ALMACENERO", "MOD_COMPRAS")
-                // Ajuste de inventario: el gerente solo consulta, no registra mermas ni hallazgos
-                .requestMatchers("/api/ajustes/**")
-                    .hasAnyAuthority("ADMIN_SISTEMA", "ROLE_ADMIN_SISTEMA", "ADMIN_NEGOCIO", "ROLE_ADMIN_NEGOCIO", "ALMACENERO", "ROLE_ALMACENERO")
+                .requestMatchers("/api/compras/**").access(escribeCompra)
+                .requestMatchers(HttpMethod.GET, "/api/ajustes/**").authenticated()
+                .requestMatchers("/api/ajustes/**").access(escribeProducto)
                 .requestMatchers("/api/reportes/**")
                     .hasAnyAuthority("ADMIN_SISTEMA", "ROLE_ADMIN_SISTEMA", "ADMIN_NEGOCIO", "ROLE_ADMIN_NEGOCIO", "GERENTE", "ROLE_GERENTE")
 
