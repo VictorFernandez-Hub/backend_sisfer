@@ -69,6 +69,9 @@ public class SecurityConfig {
                 .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                 .requestMatchers("/api/auth/**", "/login", "/css/**", "/js/**", "/images/**", "/webjars/**")
                     .permitAll()
+                // Página de error de Spring: sin esto, un 400 de una ruta pública (enlace de activación
+                // inválido, por ejemplo) se convertía en 401 "sesión expirada"
+                .requestMatchers("/error").permitAll()
 
                 // Seguridad: administrador del sistema o un rol con el módulo asignado en "Roles y accesos"
                 .requestMatchers("/api/usuarios/**", "/usuarios/**")

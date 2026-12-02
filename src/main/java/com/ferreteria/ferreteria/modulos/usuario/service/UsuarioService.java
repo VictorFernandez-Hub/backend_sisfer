@@ -5,8 +5,11 @@ import com.ferreteria.ferreteria.modulos.usuario.model.Rol;
 import com.ferreteria.ferreteria.modulos.usuario.model.Usuario;
 import com.ferreteria.ferreteria.modulos.usuario.repository.RolRepository;
 import com.ferreteria.ferreteria.modulos.usuario.repository.UsuarioRepository;
+import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 import com.ferreteria.ferreteria.modulos.seguridad.service.BitacoraService;
 import org.springframework.beans.factory.annotation.Value;
 import com.ferreteria.ferreteria.modulos.seguridad.service.CorreoService;
@@ -21,6 +24,8 @@ import java.util.Map;
 
 @Service
 public class UsuarioService {
+
+    public record InfoActivacionResponse(String usuario, String cargo) {}
 
     private final UsuarioRepository usuarioRepository;
     private final RolRepository rolRepository;
@@ -49,6 +54,7 @@ public class UsuarioService {
         return usuarioRepository.findAll().stream().map(this::aDto).toList();
     }
 
+    @Transactional
     public UsuarioResponseDTO crear(Map<String, String> datos) {
         Usuario u = new Usuario();
         u.setCuenta(datos.get("cuenta"));
@@ -80,6 +86,7 @@ public class UsuarioService {
         return aDto(guardado);
     }
 
+    @Transactional
     public UsuarioResponseDTO actualizar(Integer id, Map<String, String> datos) {
         Usuario u = usuarioRepository.findById(id).orElseThrow();
 
@@ -140,6 +147,7 @@ public class UsuarioService {
         return aDto(guardado);
     }
 
+    @Transactional
     public void reenviarActivacion(Integer id) {
         Usuario u = usuarioRepository.findById(id).orElseThrow();
         if (!"INACTIVO".equals(u.getEstado())) return;
@@ -150,8 +158,65 @@ public class UsuarioService {
         enviarActivacion(u);
     }
 
+    @Transactional(readOnly = true)
+    public InfoActivacionResponse obtenerInfoActivacion(String token) {
+        Usuario u = validarTokenActivacion(token);
+        String cargo = (u.getRol() != null && u.getRol().getNombre() != null && !u.getRol().getNombre().isBlank())
+                ? u.getRol().getNombre()
+                : "Sin cargo asignado";
+        return new InfoActivacionResponse(u.getCuenta(), cargo);
+    }
+
+    @Transactional(readOnly = true)
+    public Usuario validarTokenActivacion(String token) {
+        if (token == null || token.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El enlace de activación no es válido.");
+        }
+
+        Usuario u = usuarioRepository.findByTokenActivacion(token.trim())
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST, "El enlace no es válido, ya fue utilizado o venció."));
+
+        if (!"INACTIVO".equalsIgnoreCase(u.getEstado())) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST, "Esta cuenta ya fue activada o no está disponible para activación.");
+        }
+
+        if (u.getFecToken() == null || LocalDateTime.now().isAfter(u.getFecToken())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El enlace de activación ha vencido.");
+        }
+
+        return u;
+    }
+
+    @Transactional
+    public void activarCuenta(String token, String nuevaClave) {
+        Usuario u = validarTokenActivacion(token);
+
+        if (nuevaClave == null || nuevaClave.length() < 8
+                || !nuevaClave.matches(".*[A-Z].*")
+                || !nuevaClave.matches(".*[a-z].*")
+                || !nuevaClave.matches(".*[^A-Za-z0-9].*")) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "La clave debe tener al menos 8 caracteres, una mayúscula, una minúscula y un símbolo."
+            );
+        }
+
+        u.setHashClave(passwordEncoder.encode(nuevaClave));
+        u.setEstado("ACTIVO");
+        u.setNumIntentos((short) 0);
+        u.setTokenActivacion(null);
+        u.setFecToken(null);
+        u.setFecModifica(LocalDateTime.now());
+
+        usuarioRepository.save(u);
+        bitacora.registrar("USUARIOS", "ACTIVAR", "Activó la cuenta " + u.getCuenta());
+    }
+
     private void enviarActivacion(Usuario u) {
-        String enlace = frontendUrl + "/activar?token=" + u.getTokenActivacion();
+        String baseUrl = frontendUrl != null ? frontendUrl.replaceAll("/+$", "") : "";
+        String enlace = baseUrl + "/activar?token=" + u.getTokenActivacion();
         try {
             String html = """
                 <div style="background:#f4f4f5; padding:32px 12px; font-family:Arial, sans-serif;">
@@ -202,6 +267,7 @@ public class UsuarioService {
         );
     }
 
+    @Transactional
     public void eliminar(Integer id) {
         String eliminado = usuarioRepository.findById(id)
                 .map(u -> u.getCuenta() + " (" + u.getNombres() + " " + u.getApellidos()
