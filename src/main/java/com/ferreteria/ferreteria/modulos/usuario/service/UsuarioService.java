@@ -18,6 +18,7 @@ import org.slf4j.LoggerFactory;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -26,6 +27,8 @@ import java.util.Map;
 public class UsuarioService {
 
     public record InfoActivacionResponse(String usuario, String cargo) {}
+
+    private static final ZoneId ZONA_PERU = ZoneId.of("America/Lima");
 
     private final UsuarioRepository usuarioRepository;
     private final RolRepository rolRepository;
@@ -77,12 +80,21 @@ public class UsuarioService {
         u.setFecModifica(LocalDateTime.now());
         u.setFecAcceso(LocalDateTime.now());
         u.setRol(buscarRol(datos.get("codigoRol")));
-        String token = java.util.UUID.randomUUID().toString().replace("-", "");
-        u.setTokenActivacion(token);
-        u.setFecToken(LocalDateTime.now().plusHours(24));
+
+        boolean contratoVencido = esContratoVencido(u);
+        if (!contratoVencido) {
+            String token = java.util.UUID.randomUUID().toString().replace("-", "");
+            u.setTokenActivacion(token);
+            u.setFecToken(LocalDateTime.now().plusHours(24));
+        }
+
         Usuario guardado = usuarioRepository.save(u);
-        bitacora.registrar("USUARIOS", "CREAR", "Creó el usuario " + guardado.getCuenta());
-        enviarActivacion(guardado);
+        bitacora.registrar("USUARIOS", "CREAR", "Creó el usuario " + guardado.getCuenta()
+                + (contratoVencido ? " (contrato vencido: queda INACTIVO sin envío de activación)" : ""));
+
+        if (!contratoVencido) {
+            enviarActivacion(guardado);
+        }
         return aDto(guardado);
     }
 
@@ -97,8 +109,6 @@ public class UsuarioService {
             c.append("Correo: ").append(u.getEmail()).append(" → ").append(datos.get("email")).append("; ");
         if (!java.util.Objects.equals(u.getTelefono(), datos.get("telefono")))
             c.append("Teléfono: ").append(u.getTelefono()).append(" → ").append(datos.get("telefono")).append("; ");
-        if (!java.util.Objects.equals(u.getEstado(), datos.get("estado")))
-            c.append("estado: ").append(u.getEstado()).append(" → ").append(datos.get("estado")).append("; ");
 
         if (datos.get("nombresCompleto") != null) {
             u.setNombres(datos.get("nombresCompleto"));
@@ -125,15 +135,27 @@ public class UsuarioService {
         u.setFecInicio(aFecha(datos.get("fecInicio")));
         u.setFecFin(aFecha(datos.get("fecFin")));
 
-        if (datos.get("estado") != null) {
-            if ("BLOQUEADO".equalsIgnoreCase(datos.get("estado"))) {
+        String estadoAnterior = u.getEstado();
+        String estadoSolicitado = datos.get("estado");
+
+        if (esContratoVencido(u)) {
+            u.setEstado("INACTIVO");
+            u.setTokenActivacion(null);
+            u.setFecToken(null);
+        } else if (estadoSolicitado != null) {
+            if ("BLOQUEADO".equalsIgnoreCase(estadoSolicitado)) {
                 throw new RuntimeException("El bloqueo lo aplica el sistema tras tres intentos fallidos. Elija Activo para rehabilitar la cuenta.");
             }
-            u.setEstado(datos.get("estado"));
-            if ("ACTIVO".equalsIgnoreCase(datos.get("estado"))) {
+            u.setEstado(estadoSolicitado);
+            if ("ACTIVO".equalsIgnoreCase(estadoSolicitado)) {
                 u.setNumIntentos((short) 0);
             }
         }
+
+        if (!java.util.Objects.equals(estadoAnterior, u.getEstado())) {
+            c.append("estado: ").append(estadoAnterior).append(" → ").append(u.getEstado()).append("; ");
+        }
+
         if (datos.get("codigoRol") != null && !datos.get("codigoRol").isBlank()) {
             u.setRol(buscarRol(datos.get("codigoRol")));
         }
@@ -143,19 +165,34 @@ public class UsuarioService {
         u.setFecModifica(LocalDateTime.now());
         Usuario guardado = usuarioRepository.save(u);
         bitacora.registrar("USUARIOS", "EDITAR",
-            "Editó a " + u.getCuenta() + ". " + (c.length() == 0 ? "Sin cambios." : c.toString()));
+                "Editó a " + u.getCuenta() + ". " + (c.length() == 0 ? "Sin cambios." : c.toString()));
         return aDto(guardado);
     }
 
     @Transactional
     public void reenviarActivacion(Integer id) {
         Usuario u = usuarioRepository.findById(id).orElseThrow();
+        if (esContratoVencido(u)) {
+            if (!"INACTIVO".equalsIgnoreCase(u.getEstado())) {
+                u.setEstado("INACTIVO");
+                usuarioRepository.save(u);
+            }
+            throw new RuntimeException("No se puede reenviar correo de activación porque el contrato ya venció.");
+        }
         if (!"INACTIVO".equals(u.getEstado())) return;
         String token = java.util.UUID.randomUUID().toString().replace("-", "");
         u.setTokenActivacion(token);
         u.setFecToken(LocalDateTime.now().plusHours(24));
         usuarioRepository.save(u);
         enviarActivacion(u);
+    }
+
+    private boolean esContratoVencido(Usuario u) {
+        if (u == null) return false;
+        LocalDate hoyPeru = LocalDate.now(ZONA_PERU);
+        return "PLAZO_FIJO".equalsIgnoreCase(u.getTipoContrato())
+                && u.getFecFin() != null
+                && u.getFecFin().isBefore(hoyPeru);
     }
 
     @Transactional(readOnly = true)
