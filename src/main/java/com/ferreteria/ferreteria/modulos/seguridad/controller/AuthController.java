@@ -25,20 +25,24 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.util.HtmlUtils;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.time.DayOfWeek;
 import java.time.Duration;
-import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.temporal.TemporalAdjusters;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -69,13 +73,13 @@ public class AuthController {
 
     private static final Logger log = LoggerFactory.getLogger(AuthController.class);
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final ZoneId ZONA_PERU = ZoneId.of("America/Lima");
 
     private final Map<String, CodigoRecuperacion> codigos = new ConcurrentHashMap<>();
 
     public static final String CIERRE_REGISTRADO = "BITACORA_CIERRE_REGISTRADO";
     private static final String SESION_2FA_PENDIENTE = "SISFER_PENDING_2FA";
     private static final String COOKIE_DISPOSITIVO_2FA = "SISFER_TRUSTED_2FA";
-    private static final int DIAS_CONFIANZA_DISPOSITIVO = 7;
 
     private static final int MINUTOS_VIGENCIA = 3;
     private static final int SEGUNDOS_ESPERA_REENVIO = 60;
@@ -101,8 +105,13 @@ public class AuthController {
     public ResponseEntity<?> login(@RequestBody LoginRequestDTO loginRequest,
                                    HttpServletRequest request,
                                    HttpServletResponse response) {
+        String cuenta = loginRequest.getCuenta() == null ? "" : loginRequest.getCuenta().trim();
+        if (cuenta.contains("@")) {
+            return ResponseEntity.badRequest().body("Solo se permite nombre de usuario, no correo electrónico.");
+        }
+
         try {
-            Usuario porVencer = usuarioRepository.findByCuenta(loginRequest.getCuenta()).orElse(null);
+            Usuario porVencer = usuarioRepository.findByCuenta(cuenta).orElse(null);
             if (porVencer != null
                     && "PLAZO_FIJO".equalsIgnoreCase(porVencer.getTipoContrato())
                     && porVencer.getFecFin() != null
@@ -118,10 +127,10 @@ public class AuthController {
             }
 
             Authentication authentication = authenticationManager.authenticate(
-                    new UsernamePasswordAuthenticationToken(loginRequest.getCuenta(), loginRequest.getClave())
+                    new UsernamePasswordAuthenticationToken(cuenta, loginRequest.getClave())
             );
 
-            Usuario ingresado = usuarioRepository.findByCuenta(loginRequest.getCuenta()).orElse(null);
+            Usuario ingresado = usuarioRepository.findByCuenta(cuenta).orElse(null);
             if (ingresado == null) {
                 return ResponseEntity.status(401).body("Usuario o contraseña incorrectos.");
             }
@@ -135,12 +144,10 @@ public class AuthController {
 
             HttpSession session = request.getSession(true);
 
-            // Si este equipo/navegador ya está marcado como confiable para este usuario, entra directo
             if (dispositivoConfiableValido(request, ingresado.getIdUsuario())) {
                 return completarInicioSesion(ingresado, authentication, session);
             }
 
-            // De lo contrario, NO se abre el SecurityContext todavía: se exige código por correo
             Desafio2FA desafio = (Desafio2FA) session.getAttribute(SESION_2FA_PENDIENTE);
             if (desafio != null && desafio.idUsuario.equals(ingresado.getIdUsuario())
                     && desafio.ultimoEnvio.plusSeconds(SEGUNDOS_ESPERA_REENVIO).isAfter(LocalDateTime.now())) {
@@ -179,17 +186,17 @@ public class AuthController {
             return ResponseEntity.ok(dto);
 
         } catch (org.springframework.security.authentication.LockedException e) {
-            registrarRechazo(loginRequest.getCuenta(), "Intentó ingresar con la cuenta BLOQUEADA");
+            registrarRechazo(cuenta, "Intentó ingresar con la cuenta BLOQUEADA");
             return ResponseEntity.status(403).body(
                     "Usuario bloqueado. Comunícate con el área de sistemas para la revisión."
             );
         } catch (org.springframework.security.authentication.DisabledException e) {
-            registrarRechazo(loginRequest.getCuenta(), "Intentó ingresar con la cuenta INACTIVA");
+            registrarRechazo(cuenta, "Intentó ingresar con la cuenta INACTIVA");
             return ResponseEntity.status(403).body(
                     "Usuario inactivo. Comunícate con el administrador del negocio."
             );
         } catch (org.springframework.security.core.AuthenticationException e) {
-            Usuario fallido = usuarioRepository.findByCuenta(loginRequest.getCuenta()).orElse(null);
+            Usuario fallido = usuarioRepository.findByCuenta(cuenta).orElse(null);
             if (fallido != null && "ACTIVO".equalsIgnoreCase(fallido.getEstado())) {
                 int intentos = (fallido.getNumIntentos() == null ? 0 : fallido.getNumIntentos()) + 1;
                 fallido.setNumIntentos((short) intentos);
@@ -206,7 +213,7 @@ public class AuthController {
                 bitacora.registrarUsuario(fallido.getIdUsuario(), "SEGURIDAD", "LOGIN_FALLIDO",
                         "Contraseña incorrecta. Intento " + intentos + " de 3", false);
                 return ResponseEntity.status(401).body(
-                        "Usuario o contraseña incorrectos. Intento " + intentos + " de 3."
+                        "Contraseña incorrecta. Intento " + intentos + " de 3."
                 );
             }
             return ResponseEntity.status(401).body("Usuario o contraseña incorrectos.");
@@ -330,6 +337,9 @@ public class AuthController {
 
     private boolean dispositivoConfiableValido(HttpServletRequest request, Integer idUsuario) {
         if (idUsuario == null || request.getCookies() == null) return false;
+        ZonedDateTime ahora = ZonedDateTime.now(ZONA_PERU);
+        if (ahora.getDayOfWeek() == DayOfWeek.SUNDAY) return false;
+
         for (Cookie cookie : request.getCookies()) {
             if (COOKIE_DISPOSITIVO_2FA.equals(cookie.getName())) {
                 String valor = cookie.getValue();
@@ -345,7 +355,7 @@ public class AuthController {
                     if (campos.length != 2) return false;
                     Integer idCookie = Integer.parseInt(campos[0]);
                     long expEpochSecond = Long.parseLong(campos[1]);
-                    return idUsuario.equals(idCookie) && Instant.now().getEpochSecond() < expEpochSecond;
+                    return idUsuario.equals(idCookie) && ahora.toEpochSecond() < expEpochSecond;
                 } catch (Exception ex) {
                     return false;
                 }
@@ -355,13 +365,22 @@ public class AuthController {
     }
 
     private void agregarCookieDispositivoConfiable(HttpServletResponse response, Integer idUsuario) {
-        long expEpochSecond = Instant.now().plus(Duration.ofDays(DIAS_CONFIANZA_DISPOSITIVO)).getEpochSecond();
+        ZonedDateTime ahora = ZonedDateTime.now(ZONA_PERU);
+        ZonedDateTime finSabado = ahora
+                .with(TemporalAdjusters.nextOrSame(DayOfWeek.SATURDAY))
+                .withHour(23)
+                .withMinute(59)
+                .withSecond(59)
+                .withNano(0);
+
+        long expEpochSecond = finSabado.toEpochSecond();
+        int maxAgeSegundos = (int) Math.max(60, Duration.between(ahora, finSabado).getSeconds());
+
         String raw = idUsuario + ":" + expEpochSecond;
         String payload = Base64.getUrlEncoder().withoutPadding().encodeToString(raw.getBytes(StandardCharsets.UTF_8));
         String firma = firmarHmac(payload);
         String cookieValue = payload + "." + firma;
 
-        int maxAgeSegundos = (int) Duration.ofDays(DIAS_CONFIANZA_DISPOSITIVO).getSeconds();
         String sameSite = (cookieSameSite == null || cookieSameSite.isBlank()) ? "Lax" : cookieSameSite;
         StringBuilder sb = new StringBuilder();
         sb.append(COOKIE_DISPOSITIVO_2FA).append("=").append(cookieValue)
@@ -401,31 +420,116 @@ public class AuthController {
         return ResponseEntity.ok("Sesión cerrada exitosamente");
     }
 
-    // ===================== RECUPERACIÓN DE CLAVE =====================
+    // ===================== VALIDAR CUENTA, RECORDAR CORREO Y RECUPERACIÓN =====================
+
+    @GetMapping("/validar-cuenta")
+    public ResponseEntity<?> validarCuenta(@RequestParam String cuenta) {
+        String valor = texto(cuenta);
+        if (valor.isEmpty()) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("mensaje", "Debes ingresar un usuario."));
+        }
+
+        if (valor.contains("@")) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("mensaje", "Solo se permite nombre de usuario, no correo electrónico."));
+        }
+
+        List<Usuario> encontrados = usuarioRepository.findAllByCuentaIgnoreCase(valor);
+        if (encontrados.isEmpty()) {
+            return ResponseEntity.status(404)
+                    .body(Map.of("mensaje", "El usuario ingresado no existe."));
+        }
+
+        if (encontrados.size() > 1) {
+            return ResponseEntity.status(409)
+                    .body(Map.of("mensaje", "Existen varias cuentas con ese nombre. Comuníquese con el área de sistemas."));
+        }
+
+        Usuario usuario = encontrados.get(0);
+        String correo = normalizar(usuario.getEmail());
+        String correoEnmascarado = (!correo.isEmpty() && correo.contains("@"))
+                ? CorreoService.ocultar(correo)
+                : "";
+
+        return ResponseEntity.ok(Map.of(
+                "cuenta", usuario.getCuenta(),
+                "correoEnmascarado", correoEnmascarado
+        ));
+    }
+
+    @GetMapping("/recordar-correo")
+    public ResponseEntity<?> recordarCorreo(@RequestParam String identificador) {
+        String valor = texto(identificador);
+        if (valor.isEmpty()) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("mensaje", "Debes ingresar un usuario o correo."));
+        }
+
+        List<Usuario> encontrados = usuarioRepository.findAllByCuentaIgnoreCaseOrEmailIgnoreCase(valor, valor);
+        if (encontrados.isEmpty()) {
+            return ResponseEntity.status(404)
+                    .body(Map.of("mensaje", "El usuario o correo ingresado no existe."));
+        }
+
+        if (encontrados.size() > 1) {
+            return ResponseEntity.status(409)
+                    .body(Map.of("mensaje", "Existen varias cuentas asociadas. Comuníquese con el área de sistemas."));
+        }
+
+        Usuario usuario = encontrados.get(0);
+        String correo = normalizar(usuario.getEmail());
+        if (correo.isEmpty() || !correo.contains("@")) {
+            return ResponseEntity.status(404)
+                    .body(Map.of("mensaje", "El usuario no tiene un correo registrado."));
+        }
+
+        return ResponseEntity.ok(Map.of("correoEnmascarado", CorreoService.ocultar(correo)));
+    }
 
     @PostMapping("/solicitar-codigo")
-    public ResponseEntity<String> solicitarCodigo(@RequestBody Map<String, String> body) {
-        String email = normalizar(body.get("email"));
-        if (email.isEmpty() || !email.contains("@")) {
-            return ResponseEntity.badRequest().body("Ingrese un correo válido.");
+    public ResponseEntity<?> solicitarCodigo(@RequestBody Map<String, String> body) {
+        String identificador = texto(body.get("email"));
+        if (identificador.isEmpty()) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("mensaje", "Ingrese un usuario o correo válido."));
         }
 
-        List<Usuario> usuarios = usuarioRepository.findAllByEmailIgnoreCase(email);
+        String normal = normalizar(identificador);
+        List<Usuario> usuarios = identificador.contains("@")
+                ? usuarioRepository.findAllByEmailIgnoreCase(normal)
+                : usuarioRepository.findAllByCuentaIgnoreCaseOrEmailIgnoreCase(identificador, normal);
+
         if (usuarios.isEmpty()) {
-            return ResponseEntity.status(404).body("El correo no está registrado.");
+            return ResponseEntity.status(404)
+                    .body(Map.of("mensaje", "El usuario o correo no existe."));
         }
+
         if (usuarios.size() > 1) {
-            log.warn("Recuperación rechazada: {} cuentas comparten el correo {}", usuarios.size(), CorreoService.ocultar(email));
-            return ResponseEntity.status(409).body(
-                    "Este correo está asociado a varias cuentas. Comuníquese con el área de sistemas.");
+            log.warn("Recuperación rechazada: {} cuentas comparten el identificador {}",
+                    usuarios.size(), CorreoService.ocultar(identificador));
+            return ResponseEntity.status(409)
+                    .body(Map.of("mensaje", "Este identificador está asociado a varias cuentas. Comuníquese con el área de sistemas."));
         }
+
         Usuario usuario = usuarios.get(0);
+        if (!"ACTIVO".equalsIgnoreCase(usuario.getEstado())) {
+            return ResponseEntity.status(403)
+                    .body(Map.of("mensaje", "La cuenta no está activa para recuperar la contraseña."));
+        }
+
+        String email = normalizar(usuario.getEmail());
+        if (email.isEmpty() || !email.contains("@")) {
+            return ResponseEntity.status(400)
+                    .body(Map.of("mensaje", "La cuenta no tiene un correo válido registrado."));
+        }
 
         CodigoRecuperacion previo = codigos.get(email);
         if (previo != null && previo.creado.plusSeconds(SEGUNDOS_ESPERA_REENVIO).isAfter(LocalDateTime.now())) {
             long faltan = Duration.between(LocalDateTime.now(),
                     previo.creado.plusSeconds(SEGUNDOS_ESPERA_REENVIO)).getSeconds() + 1;
-            return ResponseEntity.status(429).body("Espere " + faltan + " segundos para pedir otro código.");
+            return ResponseEntity.status(429)
+                    .body(Map.of("mensaje", "Espere " + faltan + " segundos para pedir otro código."));
         }
 
         String codigo = String.format("%06d", RANDOM.nextInt(1_000_000));
@@ -438,25 +542,31 @@ public class AuthController {
                     htmlCodigo(usuario.getNombres(), codigo));
         } catch (Exception e) {
             codigos.remove(email, nuevo);
-            log.error("No se pudo enviar el código de recuperación a {}: {}", CorreoService.ocultar(email), e.getMessage(), e);
-            return ResponseEntity.status(502).body(
-                    "No se pudo enviar el correo en este momento. Intente nuevamente en unos minutos.");
+            log.error("No se pudo enviar el código de recuperación a {}: {}",
+                    CorreoService.ocultar(email), e.getMessage(), e);
+            return ResponseEntity.status(502)
+                    .body(Map.of("mensaje", "No se pudo enviar el correo en este momento. Intente nuevamente en unos minutos."));
         }
 
         bitacora.registrarUsuario(usuario.getIdUsuario(), "SEGURIDAD", "SOLICITAR_CODIGO",
                 "Pidió un código para recuperar la clave", true);
-        return ResponseEntity.ok("Código enviado.");
+
+        return ResponseEntity.ok(Map.of(
+                "mensaje", "Código enviado.",
+                "correoEnmascarado", CorreoService.ocultar(email)
+        ));
     }
 
     @PostMapping("/validar-codigo")
     public ResponseEntity<String> validarCodigo(@RequestBody Map<String, String> body) {
-        String error = verificarCodigo(normalizar(body.get("email")), texto(body.get("codigo")));
+        String email = resolverCorreoClave(texto(body.get("email")));
+        String error = verificarCodigo(email, texto(body.get("codigo")));
         return error == null ? ResponseEntity.ok("Código correcto.") : ResponseEntity.badRequest().body(error);
     }
 
     @PostMapping("/cambiar-clave")
     public ResponseEntity<String> cambiarClave(@RequestBody Map<String, String> body) {
-        String email = normalizar(body.get("email"));
+        String email = resolverCorreoClave(texto(body.get("email")));
         String claveNueva = body.getOrDefault("claveNueva", "");
 
         String error = verificarCodigo(email, texto(body.get("codigo")));
@@ -490,8 +600,21 @@ public class AuthController {
         return ResponseEntity.ok("Clave actualizada. Ya puede iniciar sesión.");
     }
 
+    private String resolverCorreoClave(String identificador) {
+        if (identificador.isEmpty()) return "";
+        String normal = normalizar(identificador);
+        if (codigos.containsKey(normal)) return normal;
+
+        List<Usuario> encontrados = usuarioRepository.findAllByCuentaIgnoreCaseOrEmailIgnoreCase(
+                identificador, normal);
+        if (!encontrados.isEmpty()) {
+            return normalizar(encontrados.get(0).getEmail());
+        }
+        return normal;
+    }
+
     private void registrarRechazo(String cuenta, String detalle) {
-        if (cuenta == null) return;
+        if (cuenta == null || cuenta.isEmpty()) return;
         usuarioRepository.findByCuenta(cuenta).ifPresent(u ->
                 bitacora.registrarUsuario(u.getIdUsuario(), "SEGURIDAD", "LOGIN_RECHAZADO", detalle, false));
     }
@@ -534,16 +657,13 @@ public class AuthController {
                       <p style="margin:0 0 20px; color:#4b5563;">Usa este código para completar tu inicio de sesión en dos pasos.</p>
                       <div style="background:#fff7ed; border:1px dashed #f97316; border-radius:10px; text-align:center; padding:18px;">
                         <div style="font-size:12px; color:#9a3412; letter-spacing:1px;">CÓDIGO DE ACCESO</div>
-                        <div style="font-size:34px; font-weight:bold; letter-spacing:8px; color:#f97316; margin-top:6px;">%s</div>
+                        <div style="font-size:32px; font-weight:bold; letter-spacing:8px; color:#ea580c; margin-top:6px;">%s</div>
                       </div>
-                      <p style="margin:20px 0 0; font-size:14px; color:#4b5563;">Vence en <strong>3 minutos</strong>. Si no intentaste iniciar sesión, avisa de inmediato.</p>
-                    </div>
-                    <div style="background:#fafafa; padding:14px 28px; text-align:center; font-size:12px; color:#9ca3af;">
-                      La Solución Ferretera · Km. 08 Carretera Piura – Chulucanas
+                      <p style="margin:20px 0 0; font-size:13px; color:#6b7280;">Este código vence en %d minutos.</p>
                     </div>
                   </div>
                 </div>
-                """.formatted(nombres == null || nombres.isBlank() ? "" : HtmlUtils.htmlEscape(nombres), codigo);
+                """.formatted(nombres, codigo, MINUTOS_VIGENCIA);
     }
 
     private static String htmlCodigo(String nombres, String codigo) {
@@ -556,32 +676,16 @@ public class AuthController {
                     </div>
                     <div style="padding:32px 28px; color:#1f2937;">
                       <p style="margin:0 0 8px;">Hola <strong>%s</strong>,</p>
-                      <p style="margin:0 0 20px; color:#4b5563;">Usa este código para crear tu nueva clave. Nadie de la ferretería te lo pedirá.</p>
+                      <p style="margin:0 0 20px; color:#4b5563;">Recibimos una solicitud para restablecer tu contraseña. Ingresa este código en la pantalla:</p>
                       <div style="background:#fff7ed; border:1px dashed #f97316; border-radius:10px; text-align:center; padding:18px;">
-                        <div style="font-size:12px; color:#9a3412; letter-spacing:1px;">TU CÓDIGO</div>
-                        <div style="font-size:34px; font-weight:bold; letter-spacing:8px; color:#f97316; margin-top:6px;">%s</div>
+                        <div style="font-size:12px; color:#9a3412; letter-spacing:1px;">CÓDIGO DE VERIFICACIÓN</div>
+                        <div style="font-size:32px; font-weight:bold; letter-spacing:8px; color:#ea580c; margin-top:6px;">%s</div>
                       </div>
-                      <p style="margin:20px 0 0; font-size:14px; color:#4b5563;">Vence en <strong>3 minutos</strong>. Si no pediste este cambio, ignora el mensaje.</p>
-                    </div>
-                    <div style="background:#fafafa; padding:14px 28px; text-align:center; font-size:12px; color:#9ca3af;">
-                      La Solución Ferretera · Km. 08 Carretera Piura – Chulucanas
+                      <p style="margin:20px 0 0; font-size:13px; color:#6b7280;">Este código vence en %d minutos. Si no lo solicitaste, ignora este mensaje.</p>
                     </div>
                   </div>
                 </div>
-                """.formatted(nombres == null ? "" : HtmlUtils.htmlEscape(nombres), codigo);
-    }
-
-    private static class CodigoRecuperacion {
-        final String codigo;
-        final Integer idUsuario;
-        final LocalDateTime creado = LocalDateTime.now();
-        final LocalDateTime vence = creado.plusMinutes(MINUTOS_VIGENCIA);
-        final AtomicInteger fallos = new AtomicInteger();
-
-        CodigoRecuperacion(String codigo, Integer idUsuario) {
-            this.codigo = codigo;
-            this.idUsuario = idUsuario;
-        }
+                """.formatted(nombres, codigo, MINUTOS_VIGENCIA);
     }
 
     private static class Desafio2FA {
@@ -589,43 +693,38 @@ public class AuthController {
         final String cuenta;
         final String email;
         final String codigo;
-        final LocalDateTime ultimoEnvio;
         final LocalDateTime vence;
-        final AtomicInteger fallos;
+        final LocalDateTime ultimoEnvio;
+        final AtomicInteger fallos = new AtomicInteger(0);
 
         Desafio2FA(Integer idUsuario, String cuenta, String email, String codigo) {
-            this(idUsuario, cuenta, email, codigo, LocalDateTime.now(), new AtomicInteger());
-        }
-
-        private Desafio2FA(Integer idUsuario, String cuenta, String email, String codigo,
-                           LocalDateTime ultimoEnvio, AtomicInteger fallos) {
             this.idUsuario = idUsuario;
             this.cuenta = cuenta;
             this.email = email;
             this.codigo = codigo;
-            this.ultimoEnvio = ultimoEnvio;
-            this.vence = ultimoEnvio.plusMinutes(MINUTOS_VIGENCIA);
-            this.fallos = fallos;
+            LocalDateTime ahora = LocalDateTime.now();
+            this.ultimoEnvio = ahora;
+            this.vence = ahora.plusMinutes(MINUTOS_VIGENCIA);
         }
 
         Desafio2FA conNuevoCodigo(String nuevoCodigo) {
-            return new Desafio2FA(idUsuario, cuenta, email, nuevoCodigo, LocalDateTime.now(), new AtomicInteger());
+            return new Desafio2FA(this.idUsuario, this.cuenta, this.email, nuevoCodigo);
         }
     }
 
-    @PostMapping("/activar")
-    public ResponseEntity<String> activar(@RequestBody Map<String, String> datos) {
-        String token = datos.get("token");
-        String clave = datos.get("clave");
-        Usuario u = usuarioRepository.findByTokenActivacion(token).orElse(null);
-        if (u == null || u.getFecToken() == null || u.getFecToken().isBefore(LocalDateTime.now())) {
-            return ResponseEntity.badRequest().body("Enlace inválido o vencido.");
+    private static class CodigoRecuperacion {
+        final String codigo;
+        final LocalDateTime vence;
+        final LocalDateTime creado;
+        final Integer idUsuario;
+        final AtomicInteger fallos = new AtomicInteger(0);
+
+        CodigoRecuperacion(String codigo, Integer idUsuario) {
+            this.codigo = codigo;
+            this.idUsuario = idUsuario;
+            LocalDateTime ahora = LocalDateTime.now();
+            this.creado = ahora;
+            this.vence = ahora.plusMinutes(MINUTOS_VIGENCIA);
         }
-        u.setHashClave(passwordEncoder.encode(clave));
-        u.setEstado("ACTIVO");
-        u.setTokenActivacion(null);
-        u.setFecToken(null);
-        usuarioRepository.save(u);
-        return ResponseEntity.ok("Cuenta activada.");
     }
 }
